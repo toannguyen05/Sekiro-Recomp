@@ -10,9 +10,24 @@ PMD=.venv/Scripts/pymobiledevice3.exe
 export MSYS_NO_PATHCONV=1   # keep /Documents/... a device path in Git Bash
 OUT=ios/build/device
 mkdir -p "$OUT/crash"
-# iloader appends the team ID to the bundle ID: find the installed one
-BID="$("$PMD" apps list --userspace 2>/dev/null | grep -o "\"${BUNDLE_ID:-com.recomp.sekiro}[^\"]*\"" | head -1 | tr -d '"')"
-[ -n "$BID" ] || { echo "Sekiro is not installed on the connected device" >&2; exit 1; }
+# iloader appends the team ID to the bundle ID: find the installed one. The list goes through a file in UTF-8:
+# piped, pymobiledevice3's output sometimes came out empty on Windows (app names outside the console code page)
+# The list is about 3 MB and the transfer sometimes breaks off ("Connection was terminated abruptly"): the ID found
+# is remembered in $OUT/bundle-id and the list only fetched again when that ID gives no log.
+export PYTHONIOENCODING=utf-8
+BID="$(cat "$OUT/bundle-id" 2>/dev/null || true)"
+find_bid() {
+  local k
+  for k in 1 2 3; do
+    "$PMD" apps list --userspace > "$OUT/apps.json" 2> "$OUT/apps.err" || true
+    BID="$(grep -o "\"${BUNDLE_ID:-com.recomp.sekiro}[^\"]*\"" "$OUT/apps.json" | head -1 | tr -d '"' || true)"
+    rm -f "$OUT/apps.json"
+    [ -n "$BID" ] && { printf '%s' "$BID" > "$OUT/bundle-id"; return 0; }
+  done
+  echo "Sekiro is not installed on the connected device, or the device is locked: $(tail -1 "$OUT/apps.err")" >&2
+  exit 1
+}
+[ -n "$BID" ] || find_bid
 rm -f "$OUT/Sekiro-recomp.log" "$OUT"/sekiro_*.log
 "$PMD" apps pull "$BID" /Documents/Sekiro-recomp.log "$OUT/" >/dev/null 2>&1 || echo "(no log in Documents yet)"
 # DXVK's logs, written to the game's working directory

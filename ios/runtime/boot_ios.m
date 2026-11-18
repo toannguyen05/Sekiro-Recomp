@@ -71,14 +71,26 @@ static void *game_thread(void *arg) {
 
 
 // Performance log (every 5 s into the log, with RT_FPS): CPU use per thread, to see what limits the frame rate.
+// Threads are named by their creators (the game, DXVK) or g<guest thread id> (framework patch 0009); UIKit's main
+// thread is ui-main; an unnamed system thread shows the label of the dispatch queue it is running, if any.
 #include <mach/mach.h>
+#include <dispatch/dispatch.h>
+static mach_port_t g_ui_main;
+static void thread_label(thread_act_t t, char *name, size_t n) {
+    if (t == g_ui_main) { snprintf(name, n, "ui-main"); return; }
+    thread_identifier_info_data_t ii; mach_msg_type_number_t c = THREAD_IDENTIFIER_INFO_COUNT;
+    if (thread_info(t, THREAD_IDENTIFIER_INFO, (thread_info_t)&ii, &c) || !ii.dispatch_qaddr) return;
+    void *qp = *(void **)(uintptr_t)ii.dispatch_qaddr;
+    const char *l = qp ? dispatch_queue_get_label((__bridge dispatch_queue_t)qp) : NULL;
+    if (l && *l) snprintf(name, n, "q:%s", l);
+}
 static void *perf_thread(void *arg) {
     pthread_setname_np("perf monitor");
     for (;;) {
         sleep(5);
         thread_act_array_t th; mach_msg_type_number_t n = 0;
         if (task_threads(mach_task_self(), &th, &n)) continue;
-        char line[1024]; int o = snprintf(line, sizeof line, "[perf]");
+        char line[2048]; int o = snprintf(line, sizeof line, "[perf]");
         for (mach_msg_type_number_t i = 0; i < n; i++) {
             thread_basic_info_data_t bi; mach_msg_type_number_t c = THREAD_BASIC_INFO_COUNT;
             if (thread_info(th[i], THREAD_BASIC_INFO, (thread_info_t)&bi, &c)) continue;
@@ -86,7 +98,8 @@ static void *perf_thread(void *arg) {
             if (cpu < 3.0) continue;
             char name[64] = "?"; pthread_t pt = pthread_from_mach_thread_np(th[i]);
             if (pt) pthread_getname_np(pt, name, sizeof name);
-            if (o < 900) o += snprintf(line + o, sizeof line - (size_t)o, " %s=%.0f%%", name[0] ? name : "?", cpu);
+            if (!name[0] || !strcmp(name, "?")) { snprintf(name, sizeof name, "?"); thread_label(th[i], name, sizeof name); }
+            if (o < 1900) o += snprintf(line + o, sizeof line - (size_t)o, " %.28s=%.0f%%", name[0] ? name : "?", cpu);
         }
         for (mach_msg_type_number_t i = 0; i < n; i++) mach_port_deallocate(mach_task_self(), th[i]);
         vm_deallocate(mach_task_self(), (vm_address_t)th, n * sizeof *th);
@@ -100,6 +113,7 @@ static void *perf_thread(void *arg) {
 }
 
 static void start_game(void) {
+    g_ui_main = pthread_mach_thread_np(pthread_self());   // (called on UIKit's main thread) for the [perf] lines
     pthread_attr_t at;
     pthread_attr_init(&at);
     pthread_attr_setstacksize(&at, 64u << 20);
@@ -143,6 +157,34 @@ static int is_game_dir(const char *d) {
     static int started; if (started++) return;
     setvbuf(stderr, NULL, _IONBF, 0);
     { NSString *d0 = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject; freopen(log_path(d0).fileSystemRepresentation, "w", stderr); setvbuf(stderr, NULL, _IONBF, 0); fprintf(stderr, "[boot] launched, strip claimed: %d\n", rt_guest_strip_claimed()); }
+    // Documents/<log_name>.env: NAME=VALUE lines, set before anything starts and over the defaults below, so a
+    // setting can change on the device without a new build (pushed over USB or written in the Files app), e.g.
+    // SEKIRO_METALFX=1, DXVK_HUD=fps, MESA_* driver options. '#' starts a comment line.
+    {
+        NSString *d0 = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
+        NSString *path = [d0 stringByAppendingPathComponent:[NSString stringWithFormat:@"%s.env", rt_game.log_name]];
+        NSString *text = [NSString stringWithContentsOfFile:path encoding:NSUTF8StringEncoding error:nil];
+        for (NSString *raw in [text componentsSeparatedByCharactersInSet:NSCharacterSet.newlineCharacterSet]) {
+            NSString *line = [raw stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet];
+            NSRange eq = [line rangeOfString:@"="];
+            if (!line.length || [line hasPrefix:@"#"] || eq.location == NSNotFound || eq.location == 0) continue;
+            NSString *k = [[line substringToIndex:eq.location] stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet];
+            NSString *v = [[line substringFromIndex:eq.location + 1] stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet];
+            setenv(k.UTF8String, v.UTF8String, 1);
+            fprintf(stderr, "[boot] env %s=%s (%s)\n", k.UTF8String, v.UTF8String, path.lastPathComponent.UTF8String);
+        }
+    }
+    // <prefix>_METALFX=1: KosmicKrisp scales each frame up to the screen's pixels with MetalFX (DOOM-Recomp
+    // ios/patches/mesa/0004, which works on framework patch 0002's Metal 3 present)
+    {
+        const char *fx = rt_game_env("METALFX");
+        if (fx && *fx == '1') {
+            setenv("MESA_KK_LEGACY_PRESENT", "1", 0);
+            setenv("MESA_KK_METALFX", "1", 0);
+            char s[32]; snprintf(s, sizeof s, "%g", (double)((UIWindowScene *)scene).screen.nativeScale);
+            setenv("MESA_KK_METALFX_SCALE", s, 0);   // the screen's pixels per point
+        }
+    }
     { char exe[PATH_MAX]; uint32_t n = sizeof exe; if (!_NSGetExecutablePath(exe, &n)) setenv("RT_VULKAN_LIB", exe, 0); }   // vk_ios.c
     // translated DLLs the app ships (DXVK's d3d11/dxgi) are mapped from the bundle (framework patch 0003)
     setenv("RT_MODULE_DIR", NSBundle.mainBundle.resourcePath.fileSystemRepresentation, 0);

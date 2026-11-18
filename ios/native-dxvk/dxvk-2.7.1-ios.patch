@@ -1,0 +1,149 @@
+diff --git a/src/dxgi/dxgi_main.cpp b/src/dxgi/dxgi_main.cpp
+index 17530f5..3c60afe 100644
+--- a/src/dxgi/dxgi_main.cpp
++++ b/src/dxgi/dxgi_main.cpp
+@@ -3,7 +3,9 @@
+ 
+ namespace dxvk {
+   
++#ifndef DXVK_SINGLE_IMAGE
+   Logger Logger::s_instance("dxgi.log");
++#endif
+   
+   HRESULT createDxgiFactory(UINT Flags, REFIID riid, void **ppFactory) {
+     try {
+diff --git a/src/util/util_bit.h b/src/util/util_bit.h
+index 2a53025..072143b 100644
+--- a/src/util/util_bit.h
++++ b/src/util/util_bit.h
+@@ -204,6 +204,12 @@ namespace dxvk::bit {
+     #endif
+   }
+ 
++#ifdef __APPLE__
++  inline uint32_t tzcnt(unsigned long n) { return tzcnt(uint64_t(n)); }
++  inline uint32_t bsf(unsigned long n) { return bsf(uint64_t(n)); }
++  inline uint32_t lzcnt(unsigned long n) { return lzcnt(uint64_t(n)); }
++#endif
++
+   template<typename T>
+   uint32_t pack(T& dst, uint32_t& shift, T src, uint32_t count) {
+     constexpr uint32_t Bits = 8 * sizeof(T);
+diff --git a/src/util/util_env.cpp b/src/util/util_env.cpp
+index c86c3ab..f10709d 100644
+--- a/src/util/util_env.cpp
++++ b/src/util/util_env.cpp
+@@ -6,6 +6,10 @@
+ #ifdef __linux__
+ #include <unistd.h>
+ #include <limits.h>
++#elif defined(__APPLE__)
++#include <mach-o/dyld.h>
++#include <pthread.h>
++#include <limits.h>
+ #elif defined(__FreeBSD__)
+ #include <sys/sysctl.h>
+ #include <unistd.h>
+@@ -93,6 +97,12 @@ namespace dxvk::env {
+     size_t count = readlink("/proc/self/exe", exePath.data(), exePath.size());
+ 
+     return std::string(exePath.begin(), exePath.begin() + count);
++#elif defined(__APPLE__)
++    char exePath[PATH_MAX] = {};
++    uint32_t size = PATH_MAX;
++    if (_NSGetExecutablePath(exePath, &size) != 0)
++      return "";
++    return std::string(exePath);
+ #elif defined(__FreeBSD__)
+     int mib[4] = {CTL_KERN, KERN_PROC, KERN_PROC_PATHNAME, getpid()};
+     char exePath[PATH_MAX] = {};
+@@ -127,7 +137,11 @@ namespace dxvk::env {
+ #else
+     std::array<char, 16> posixName = {};
+     dxvk::str::strlcpy(posixName.data(), name.c_str(), 16);
++#ifdef __APPLE__
++    ::pthread_setname_np(posixName.data());
++#else
+     ::pthread_setname_np(pthread_self(), posixName.data());
++#endif
+ #endif
+   }
+ 
+diff --git a/src/util/util_math.h b/src/util/util_math.h
+index 9276d93..a712940 100644
+--- a/src/util/util_math.h
++++ b/src/util/util_math.h
+@@ -1,6 +1,7 @@
+ #pragma once
+ 
+ #include <cmath>
++#include <cstddef>
+ 
+ namespace dxvk {
+   
+diff --git a/src/util/util_win32_compat.h b/src/util/util_win32_compat.h
+index 5b156c6..c9b8ac1 100644
+--- a/src/util/util_win32_compat.h
++++ b/src/util/util_win32_compat.h
+@@ -1,6 +1,6 @@
+ #pragma once
+ 
+-#if defined(__unix__)
++#if defined(__unix__) || defined(__APPLE__)
+ 
+ #include <windows.h>
+ #include <dlfcn.h>
+diff --git a/src/vulkan/vulkan_loader.cpp b/src/vulkan/vulkan_loader.cpp
+index f9d1e98..789c60c 100644
+--- a/src/vulkan/vulkan_loader.cpp
++++ b/src/vulkan/vulkan_loader.cpp
+@@ -10,6 +10,12 @@
+ namespace dxvk::vk {
+ 
+   static std::pair<HMODULE, PFN_vkGetInstanceProcAddr> loadVulkanLibrary() {
++#ifdef __APPLE__
++    if (auto proc = dlsym(RTLD_DEFAULT, "vkGetInstanceProcAddr")) {
++      Logger::info("Vulkan: vkGetInstanceProcAddr from the app (vk_ios.c)");
++      return std::make_pair(HMODULE(nullptr), reinterpret_cast<PFN_vkGetInstanceProcAddr>(proc));
++    }
++#endif
+     static const std::array<const char*, 2> dllNames = {{
+ #ifdef _WIN32
+       "winevulkan.dll",
+diff --git a/src/wsi/wsi_platform.cpp b/src/wsi/wsi_platform.cpp
+index c6f12bd..2145f0a 100644
+--- a/src/wsi/wsi_platform.cpp
++++ b/src/wsi/wsi_platform.cpp
+@@ -20,6 +20,9 @@ namespace dxvk::wsi {
+ #endif
+ #if defined(DXVK_WSI_GLFW)
+     &GlfwWSI,
++#endif
++#if defined(DXVK_WSI_RECOMP)
++    &RecompWSI,
+ #endif
+   };
+ 
+@@ -33,6 +36,8 @@ namespace dxvk::wsi {
+         // for other platforms however we _need_ to know which WSI to use!
+ #if defined(DXVK_WSI_WIN32)
+         hint = "Win32";
++#elif defined(DXVK_WSI_RECOMP)
++        hint = "Recomp";
+ #else
+         throw DxvkError("DXVK_WSI_DRIVER environment variable unset");
+ #endif
+diff --git a/src/wsi/wsi_platform.h b/src/wsi/wsi_platform.h
+index 80dd8c5..3107420 100644
+--- a/src/wsi/wsi_platform.h
++++ b/src/wsi/wsi_platform.h
+@@ -114,6 +114,9 @@ namespace dxvk::wsi {
+ #if defined(DXVK_WSI_GLFW)
+   extern WsiBootstrap GlfwWSI;
+ #endif
++#if defined(DXVK_WSI_RECOMP)
++  extern WsiBootstrap RecompWSI;
++#endif
+ 
+   void init();
+   void quit();

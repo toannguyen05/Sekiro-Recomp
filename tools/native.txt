@@ -2,3 +2,20 @@
 # Each name is a void N_x(CPU *c) taking Win64 arguments from c and returning in rax.
 140046c40 N_bn_mul_mont   # OpenSSL bn_mul_mont (x86_64-mont.pl), its Win64 entry
 1426963a0 N_longjmp       # MSVC longjmp (vcruntime longjmp.asm): host _longjmp to the translated setjmp (src/sekiro_setjmp.c, recomp_win.py fix 7)
+# The statically linked CRT's memory and string routines (VS2017 vcruntime and UCRT, x64; the SSE2 paths, which the
+# emulated CPU selects), and the game's own out-of-line strcmp/strlen. Direct call sites in the exe in brackets.
+14237a230 N_crt_memmove   # vcruntime memcpy, which is also memmove (memcpy.asm: one overlap-safe routine) [2485 calls, 54 jumps]
+14237a000 N_crt_memset    # vcruntime memset (memset.asm) [1575 calls, 110 jumps]
+14237ae30 N_crt_memcmp    # vcruntime memcmp (memcmp.asm): -1/0/1 [116]
+14237b158 N_crt_memchr    # vcruntime memchr [14]
+14237af8c N_crt_strchr    # vcruntime strchr (SSE2) [324]
+14237b018 N_crt_strrchr   # vcruntime strrchr (SSE2 path) [51]
+14237b174 N_crt_strstr    # vcruntime strstr (SSE2 path) [35]
+142388260 N_crt_strcmp    # UCRT strcmp (strcmp.asm): -1/0/1 [266]
+142387f70 N_crt_strncmp   # UCRT strncmp (strncmp.asm): -1/0/1 [241]
+14237aef8 N_crt_wcschr    # vcruntime wcschr (SSE2) [226]
+14237b568 N_crt_wcsrchr   # vcruntime wcsrchr (the path without SSE4.2) [31]
+14237b368 N_crt_wcsstr    # vcruntime wcsstr (SSE2 path) [36]
+142385780 N_crt_wcsncmp   # UCRT wcsncmp [156]
+141652890 N_dl_strcmp     # the game's string library: strcmp intrinsic out of line, -1/0/1 in eax [327]
+1416528c0 N_dl_strlen     # the game's string library: strlen intrinsic out of line [140]

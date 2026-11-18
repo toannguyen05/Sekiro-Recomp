@@ -1,2 +1,8 @@
-# Debug probes for sekiro.exe: C run before the guest instruction (translator --probes; C.<reg> are the registers).
-# "<address> <C statement>" lines; none at the moment (the GXInitialize ones found the D3DGetBlobPart stub, fixed).
+# Probes for sekiro.exe: C run before the guest instruction (translator --probes; C.<reg> are the registers).
+# "<address> <C statement>" lines.
+#
+# The game's frame limiter (main loop, F_1411ab400) spins on QueryPerformanceCounter until the frame's time is up:
+# a whole core at 60 fps in menus, and on the iPad CPU and GPU share one power budget. Before each QPC call xmm0
+# holds the seconds left (clamped to 0..target): sleep while more than 0.5 ms remain (1 ms steps above 2 ms, then
+# 0.2 ms), and spin the rest, so frames end at most ~0.2 ms later than before.
+1411ab887 { float rem_ = C.xmm[0].f[0]; if (rem_ > 0.0005f) { extern int usleep(unsigned int); usleep(rem_ > 0.002f ? 1000u : 200u); } }

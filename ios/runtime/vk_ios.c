@@ -39,6 +39,16 @@ static void VKAPI_CALL features2(VkPhysicalDevice pd, VkPhysicalDeviceFeatures2 
 // KosmicKrisp lacks too: the extension is listed for DXVK and left out of the driver's device request.
 static PFN_vkEnumerateDeviceExtensionProperties real_device_extensions;
 static int added_pipeline_library;
+// VK_KHR_present_wait is not offered. KosmicKrisp ends vkWaitForPresentKHR in -[CAMetalDrawable
+// addPresentedHandler:], when the frame is on the screen (a refresh or more after the GPU is done), and DXVK holds the
+// game's Present() on that wait: with a frame latency of 1 it capped Sekiro at 48 fps on a 120 Hz screen with the GPU
+// partly idle. Without the extension DXVK counts a frame done when its GPU work completes (Presenter::signalFrame);
+// nextDrawable still keeps the game in step with the display. RT_VK_PRESENT_WAIT=1 offers it again.
+static int hidden_extension(const char *e) {
+    static int keep = -1;
+    if (keep < 0) keep = getenv("RT_VK_PRESENT_WAIT") != NULL;
+    return !keep && (!strcmp(e, "VK_KHR_present_wait") || !strcmp(e, "VK_KHR_present_wait2"));
+}
 static VkResult VKAPI_CALL device_extensions(VkPhysicalDevice pd, const char *layer, uint32_t *count, VkExtensionProperties *props) {
     if (layer) return real_device_extensions(pd, layer, count, props);
     uint32_t n = 0;
@@ -48,6 +58,9 @@ static VkResult VKAPI_CALL device_extensions(VkPhysicalDevice pd, const char *la
     if (!all) return VK_ERROR_OUT_OF_HOST_MEMORY;
     r = real_device_extensions(pd, NULL, &n, all);
     if (r < 0) { free(all); return r; }
+    uint32_t kept = 0;
+    for (uint32_t i = 0; i < n; i++) if (!hidden_extension(all[i].extensionName)) all[kept++] = all[i];
+    n = kept;
     int have = 0;
     for (uint32_t i = 0; i < n; i++) if (!strcmp(all[i].extensionName, VK_KHR_PIPELINE_LIBRARY_EXTENSION_NAME)) have = 1;
     if (!have) {

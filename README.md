@@ -52,8 +52,26 @@ The device runs on the way to gameplay needed these fixes:
 | 9 | abort in `RtlUnwindEx` when entering a map | `setjmp`/`longjmp` (translator fix 7, native `longjmp`) |
 
 ## M4: performance
-Measured with the Metal HUD at the lowest settings: about 33 fps with 33.7 ms of GPU time per frame before the
-work below; 29–40 fps after it. Done so far:
+Measured with the Metal HUD at the lowest settings, 1600x900: about 33 fps with 33.7 ms of GPU time per frame at
+first; now 60 fps in menus and light scenes (12.9 ms of GPU time), about 30–55 fps in gameplay (median 34), where
+the main thread mostly waits on DXVK for the GPU. Done so far:
+- **Code built for the device's CPU** (`CPU_TARGET`, default `apple-m3`): the translated code keeps x86's memory
+  order with an acquire load or release store per guest access; the default iOS CPU (apple-a7) made those LDAR,
+  which waits for every earlier STLR, and atomics LL/SC loops. M3/M4 have LDAPR and LSE. KosmicKrisp too
+  (DOOM-Recomp's `IOS_CPU`).
+- **No present wait.** KosmicKrisp ends `vkWaitForPresentKHR` when the frame is on the screen, and DXVK held the
+  game's `Present()` on it: a 48 fps ceiling on the 120 Hz screen with the GPU partly idle. `vk_ios.c` doesn't offer
+  `VK_KHR_present_wait` (`RT_VK_PRESENT_WAIT=1` does).
+- **The game's frame limiter sleeps** instead of spinning on `QueryPerformanceCounter` (a probe in
+  `tools/probes.txt`): the main thread went from 85–99% of a core in menus to 15%, and the CPU's power budget is
+  shared with the GPU.
+- **Native CRT routines:** memcpy/memmove, memset, memcmp, memchr, strchr, strrchr, strstr, strcmp, strncmp,
+  wcschr, wcsrchr, wcsstr, wcsncmp and the game's own out-of-line strcmp/strlen (`src/sekiro_native.c`,
+  `tools/native.txt`), each matched against the translated routine on random cases on the PC.
+- **Lighter Metal 4 submissions** (DOOM-Recomp `ios/patches/mesa/0003`): one commit per submit, the residency set
+  committed only when it changed. Metal's submission queue went from 30–70% of a core to about 10–45%.
+- **MetalFX** (DOOM-Recomp `ios/patches/mesa/0004`, `SEKIRO_METALFX=1`): the game renders at its own resolution and
+  each frame is scaled up to the screen's pixels at present.
 - **DXVK's tiler path.** DXVK 2.7.1 enables its path for tile-based GPUs (render pass load/store ops kept, no
   submission in the middle of a pass, render passes in primary command buffers) by driver, for Honeykrisp (Mesa on
   Apple GPUs under Linux) but not KosmicKrisp. `vk_ios.c` reports KosmicKrisp's driver ID as Honeykrisp's.
@@ -65,9 +83,15 @@ work below; 29–40 fps after it. Done so far:
   (framework patch `0009`; the main thread is user-interactive).
 - The diagnostics are off unless `SEKIRO_DIAG=1` (below).
 
-Known costs: the translated code's memory ordering (every aligned guest access is an acquire load or release
-store), KosmicKrisp's command encoding (the Metal HUD reports a high CPU encoding cost), and first-time pipeline
-compiles.
+Known costs: the GPU work of the translated shaders (DXBC → SPIR-V → NIR → MSL, with D3D11's robustness), DXVK
+running as translated code, and first-time pipeline compiles. Running DXVK natively is designed in
+`ios/native-dxvk/design.md` (feasible; DXVK 2.7.1 compiles for iOS on the PC; estimated 4–6 weeks, +5–20% in
+CPU-heavy scenes).
+
+Settings on the device without a new build:
+- `Documents/Sekiro-recomp.env`: `NAME=VALUE` lines set before anything starts (`SEKIRO_METALFX=1`, `MESA_*`, `RT_*`).
+- `Documents/Sekiro/dxvk.conf`: DXVK's options (its HUD, `dxgi.maxFrameRate`, `d3d11.samplerAnisotropy`, ...).
+- `ios/windows/device-log.sh` pulls the logs; `pymobiledevice3 apps push` puts these files on the device.
 
 ## What the port contains
 - `src/game.c` holds the game settings (`RtGame`). `.image` loads the unpacked exe that is bundled in the app, so
@@ -116,7 +140,10 @@ compiles.
   - `0003`: module DLLs from the app bundle first, checked against the translated file; TLS callbacks.
   - `0004`: `GetEnvironmentVariable` passes DXVK its `DXVK_*` settings.
   - `0005`: failed `CreateFile` calls are logged with their Windows and host paths.
-  - `0009`: QoS for the game's threads; `SetThreadDescription` names the host thread.
+  - `0009`: QoS for the game's threads; guest threads are named `g<tid>` until the game names them, and
+    `SetThreadDescription` names the host thread (the per-thread `[perf]` lines; UIKit's thread is `ui-main`,
+    system threads show their dispatch queue).
+  - `0010`, only with `SEKIRO_PROFILE=1`: the functions the game's main thread spends its time in (`[profile]`).
   - Diagnostics, only with `SEKIRO_DIAG=1`: `0006` (what the main thread runs, by call chain, and every thread's
     native calls), `0007` (the objects threads poll, who made them, how often they were set), `0008` (files
     opened, and every read with its offset).
@@ -144,6 +171,8 @@ Options (environment variables):
 - `JOBS`: the number of parallel compiles.
 - `VULKAN_DYLIB`: the KosmicKrisp dylib to embed.
 - `SEKIRO_DIAG=1`: the diagnostics build (framework patches `0006`–`0008`).
+- `SEKIRO_PROFILE=1`: the main thread's profile (framework patch `0010`; light).
+- `CPU_TARGET`: the device's CPU for `-mcpu` (default `apple-m3`, for M3/M4 iPads; `apple-a14` for an A14/M1 one).
 
 ## Test
 1. Install `ios/build/Sekiro.ipa` with iloader (Import IPA).

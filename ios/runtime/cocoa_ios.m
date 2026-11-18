@@ -163,8 +163,10 @@ static void layout_view(RTView *v) {
     CGRect f = CGRectMake(floor((b.size.width - v.gw * k) / 2), floor((b.size.height - v.gh * k) / 2), v.gw * k, v.gh * k);
     v.frame = f;
     v.pxPerPt = 1.0 / k;
-    v.contentScaleFactor = 1.0 / k;
-    ((CAMetalLayer *)v.layer).contentsScale = 1.0 / k;
+    // a hair above 1/k: bounds x scale (the surface size Mesa reports, truncated) would otherwise come out as
+    // 1919.9999 x 1079.9999 for 1920x1080, and DXVK made a 1919x1079 swapchain
+    v.contentScaleFactor = (1.0 / k) * (1.0 + 1e-6);
+    ((CAMetalLayer *)v.layer).contentsScale = (1.0 / k) * (1.0 + 1e-6);
 }
 static void relayout_all(void) { for (RTView *v in g_views) layout_view(v); }
 

@@ -24,9 +24,21 @@ done
 DXVK_VERSION=2.7.1
 DXVK="$OUT/dxvk-$DXVK_VERSION/x64"
 PY=.venv/Scripts/python.exe
-CC=("$TC/clang.exe" -target arm64-apple-ios26.0 -isysroot "$SDK" -iframework "$SDK/System/Library/SubFrameworks")
+# -mcpu: the translated code keeps x86's memory order with an acquire load or release store for each guest access.
+# The default arm64 iOS CPU (apple-a7, ARMv8.0) makes those LDAR, which waits for every earlier STLR, and atomics
+# LDAXR/STLXR loops. Apple M3 and later (the iPad's M4) have RCpc and LSE: LDAPR, which x86's order allows to pass
+# an earlier store, and single-instruction atomics. CPU_TARGET= chooses another (apple-a14 for an A14/M1 device).
+CPU_TARGET="${CPU_TARGET:-apple-m3}"
+CC=("$TC/clang.exe" -target arm64-apple-ios26.0 -mcpu="$CPU_TARGET" -isysroot "$SDK" -iframework "$SDK/System/Library/SubFrameworks")
 say() { printf '\n==> %s\n' "$*"; }
 die() { printf '\nerror: %s\n' "$*" >&2; exit 1; }
+# objects built with other compiler flags are rebuilt (the staleness checks below only compare file times)
+mkdir -p "$OUT"
+if [ "$(cat "$OUT/.cc-flags" 2>/dev/null)" != "${CC[*]}" ]; then
+  find "$OUT" -name '*.o' -delete 2>/dev/null || true
+  rm -f "$OUT"/lib*.a
+  printf '%s' "${CC[*]}" > "$OUT/.cc-flags"
+fi
 # stale TARGET DEP...: TARGET is missing or older than a DEP
 stale() { local t="$1"; shift; [ -e "$t" ] || return 0; local d; for d in "$@"; do [ "$d" -nt "$t" ] && return 0; done; return 1; }
 
@@ -129,6 +141,8 @@ tr -d '\r' < framework/runtime/rt.c > "$OUT/rt.c.tmp"
 tr -d '\r' < ios/patches/framework/0001-ios-claim-guest-strip.patch | patch -s "$OUT/rt.c.tmp"
 # module DLLs from the app bundle ($RT_MODULE_DIR) first; refused if not the translated file; TLS callbacks
 tr -d '\r' < ios/patches/framework/0003-module-dir-and-tls-callbacks.patch | patch -s "$OUT/rt.c.tmp"
+# SEKIRO_PROFILE=1: the functions the game's main thread spends its time in ([profile] lines every 15 s; light)
+[ "${SEKIRO_PROFILE:-0}" = 1 ] && { tr -d '\r' < ios/patches/framework/0010-main-thread-profiler.patch | patch -s "$OUT/rt.c.tmp"; }
 # diagnostics: what the game's main thread keeps running, and every thread's native calls ([sample] lines every 15 s)
 [ "$DIAG" = 1 ] && { tr -d '\r' < ios/patches/framework/0006-main-thread-sampler.patch | patch -s "$OUT/rt.c.tmp"; }
 # rt_backtrace only lists return addresses below DOOM's .text end (0x1fc3000): use the whole image

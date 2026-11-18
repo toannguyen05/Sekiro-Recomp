@@ -1,0 +1,64 @@
+--- a/runtime/rt.c	2026-11-18 19:34:27.345548200 +0700
++++ b/runtime/rt.c	2026-11-18 19:34:43.233285800 +0700
+@@ -533,6 +533,61 @@
+     pthread_t t; pthread_create(&t, NULL, watchdog, (void *)(intptr_t)atoi(e));
+ }
+ 
++// ---------------- profiler (SEKIRO_PROFILE=1 builds): where the game's main thread spends its time ----------------
++// Every millisecond the function the first guest thread (the game's main thread) is in: c->fn, set on entry to
++// every translated function (in a native import or a wait it is the caller). Every 15 s the 40 most frequent, each
++// with its share of the samples, and the 20 most frequent callers (the first return address into the image on the
++// stack). Racy reads of another thread's state, debugging only; costs a few microseconds per millisecond.
++#define NPROF 16384
++typedef struct { uint64_t key; uint32_t n; } ProfSlot;
++static ProfSlot prof_fn[NPROF], prof_caller[NPROF];
++static void prof_add(ProfSlot *t, uint64_t k) {
++    uint64_t h = (k * 0x9E3779B97F4A7C15ull) >> 50;
++    for (uint64_t i = 0; i < 64; i++) {
++        ProfSlot *e = &t[(h + i) & (NPROF - 1)];
++        if (e->key == k) { e->n++; return; }
++        if (!e->key) { e->key = k; e->n = 1; return; }
++    }
++}
++static int prof_cmp(const void *a, const void *b) { const ProfSlot *x = a, *y = b; return y->n > x->n ? 1 : y->n < x->n ? -1 : 0; }
++static void prof_dump(const char *what, ProfSlot *t, int top) {
++    static ProfSlot tmp[NPROF];
++    memcpy(tmp, t, sizeof tmp); memset(t, 0, sizeof tmp);
++    uint64_t total = 0;
++    for (int i = 0; i < NPROF; i++) total += tmp[i].n;
++    if (!total) return;
++    qsort(tmp, NPROF, sizeof *tmp, prof_cmp);
++    char line[3072]; int o = snprintf(line, sizeof line, "[profile] main thread %s (%llu samples):", what, (unsigned long long)total);
++    for (int i = 0; i < top && tmp[i].n && o < 2900; i++)
++        o += snprintf(line + o, sizeof line - (size_t)o, " %llx=%.1f%%", (unsigned long long)tmp[i].key, 100.0 * tmp[i].n / (double)total);
++    rt_log("%s\n", line);
++}
++static void *profiler(void *p) {
++    (void)p;
++    uint64_t last = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
++    for (;;) {
++        usleep(1000);
++        CPU *c = ncpus > 0 ? all_cpus[0] : NULL;
++        if (c && c->fn) {
++            prof_add(prof_fn, c->fn);
++            for (uint64_t q = c->rsp; q >= c->stack_lo && q < c->stack_hi && q < c->rsp + 0x400; q += 8) {
++                uint64_t v = rd64(q);
++                if (v >= gimage_base + 0x1000 && v < gimage_base + gimage_size) { prof_add(prof_caller, v); break; }
++            }
++        }
++        uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
++        if (now - last >= 15000000000ull) {
++            prof_dump("functions", prof_fn, 40);
++            prof_dump("callers", prof_caller, 20);
++            last = now;
++        }
++    }
++    return NULL;
++}
++__attribute__((constructor)) static void profiler_start(void) {
++    pthread_t t; pthread_create(&t, NULL, profiler, NULL);
++}
++
+ // getenv("<env_prefix>_<name>"): the game's environment settings (game.h)
+ #include "game.h"
+ const char *rt_game_env(const char *name) {
