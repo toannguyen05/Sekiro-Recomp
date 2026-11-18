@@ -1,0 +1,34 @@
+--- a/runtime/handles.c	2026-11-18 18:31:35.421138700 +0700
++++ b/runtime/handles.c	2026-11-18 18:44:05.480893300 +0700
+@@ -6,6 +6,7 @@
+ #include "rt.h"
+ #include "handles.h"
+ #include <pthread.h>
++#include <pthread/qos.h>
+ #include <time.h>
+ #include <errno.h>
+ #include <mach/mach_time.h>
+@@ -387,6 +388,9 @@
+     if (ptid) wr32(ptid, ts->obj->tid);
+     pthread_attr_t at; pthread_attr_init(&at); pthread_attr_setstacksize(&at, 8u << 20);   // host stack for nested C frames
+     pthread_attr_setdetachstate(&at, PTHREAD_CREATE_DETACHED);
++    // the game's threads (render, workers, loaders, DXVK's) get the QoS of work the user waits for: Apple's scheduler
++    // otherwise treats them as default-QoS, slower to get performance cores and high clocks under load
++    pthread_attr_set_qos_class_np(&at, QOS_CLASS_USER_INITIATED, 0);
+     pthread_t t;
+     if (pthread_create(&t, &at, thread_main, ts)) { RET(0); return; }
+     ts->obj->pt = t;
+@@ -414,7 +418,12 @@
+ void I_kernel32_dll_GetThreadPriority(CPU *c) { RET(0); }
+ void I_kernel32_dll_SetThreadAffinityMask(CPU *c) { RET(rt_cpu_mask()); }
+ void I_kernel32_dll_SetThreadIdealProcessor(CPU *c) { RET(0); }
+-void I_kernel32_dll_SetThreadDescription(CPU *c) { RET(0); }
++// SetThreadDescription(thread, name): the host thread gets the name when it is the caller's own (DXVK names its
++// threads so), for the [perf] lines and crash reports
++void I_kernel32_dll_SetThreadDescription(CPU *c) {
++    if ((A0 == ~1ull || A0 == thread_self_handle()) && A1) { char *s = w16_to_utf8(PTR(A1)); if (s) { pthread_setname_np(s); free(s); } }
++    RET(0);
++}
+ void I_kernel32_dll_SetThreadPriorityBoost(CPU *c) { RET(1); }
+ void I_kernel32_dll_SetPriorityClass(CPU *c) { RET(1); }
+ void I_kernel32_dll_GetPriorityClass(CPU *c) { RET(0x20); }

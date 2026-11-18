@@ -1,0 +1,158 @@
+--- a/runtime/rt.c	2026-11-18 16:06:50.679069400 +0700
++++ b/runtime/rt.c	2026-11-18 16:47:38.848077700 +0700
+@@ -35,6 +35,26 @@
+ static struct { gfn fn; const char *name; } hostfns[NHOST];
+ static int nhost;
+ static pthread_mutex_t host_mu = PTHREAD_MUTEX_INITIALIZER;
++// (sampler, below) native functions called through pointers (Vulkan, GetProcAddress results, COM vtables of ours),
++// by thread, function and call site: what a thread that makes no progress keeps polling, what the others do.
++// Key: thread id / 4 (11 bits) | function index + 1 (13 bits) | call site (40 bits). The counts are reset by the
++// sampler every 15 s, the keys stay (a call site is a key for good).
++#define NHOSTCALL 16384
++static struct { uint64_t key; uint32_t n; } host_calls[NHOSTCALL];
++static void host_count(CPU *c, uint32_t idx, uint64_t ret) {
++    uint64_t tid = c->gsbase ? (uint64_t)(*(volatile uint32_t *)(uintptr_t)(c->gsbase + 0x48) >> 2) & 0x7FF : 0;
++    uint64_t k = tid << 53 | (uint64_t)(idx + 1) << 40 | (ret & 0xFFFFFFFFFFull);
++    uint64_t h = (k * 0x9E3779B97F4A7C15ull) >> 50;
++    for (int i = 0; i < 32; i++) {
++        uint64_t j = (h + (uint64_t)i) & (NHOSTCALL - 1), cur = __atomic_load_n(&host_calls[j].key, __ATOMIC_RELAXED);
++        if (!cur) {
++            uint64_t want = 0;
++            if (__atomic_compare_exchange_n(&host_calls[j].key, &want, k, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) cur = k;
++            else cur = want;
++        }
++        if (cur == k) { __atomic_fetch_add(&host_calls[j].n, 1, __ATOMIC_RELAXED); return; }
++    }
++}
+ uint64_t rt_host_fn(gfn f, const char *name) {
+     pthread_mutex_lock(&host_mu);
+     for (int i = 0; i < nhost; i++) if (hostfns[i].fn == f) { pthread_mutex_unlock(&host_mu); return HOSTFN_BASE + 16ull * i; }
+@@ -91,6 +111,7 @@
+ void call_ind_slow(CPU *c, uint64_t t) {
+     if (t >= HOSTFN_BASE && t < HOSTFN_BASE + 16ull * nhost) {
+         // native function: cdecl-like, the caller's return address is still on the guest stack
++        host_count(c, (uint32_t)((t - HOSTFN_BASE) / 16), rd64(c->rsp));
+         hostfns[(t - HOSTFN_BASE) / 16].fn(c);
+         c->rsp += 8;
+         return;
+@@ -533,6 +554,120 @@
+     pthread_t t; pthread_create(&t, NULL, watchdog, (void *)(intptr_t)atoi(e));
+ }
+ 
++// ---------------- sampler (RT_SAMPLE=0 turns it off): what the first guest thread, the game's main thread, keeps running ----------------
++// Every millisecond its current function (c->fn, set on entry to every translated function) and the first return
++// address into the image on its stack (that function's caller); every 15 s the most frequent of each, and the native
++// functions each thread called through pointers (name@call site:count). For a game that runs frames but makes no progress, this shows which
++// step it is stuck in and what it polls. Racy reads, debugging only.
++#define NSAMPLE 8192
++typedef struct { uint64_t key; uint32_t n; } SampleSlot;
++static SampleSlot sample_fn[NSAMPLE], sample_ret[NSAMPLE];
++static void sample_add(SampleSlot *t, uint64_t k) {
++    uint64_t h = (k * 0x9E3779B97F4A7C15ull) >> 51;
++    for (int i = 0; i < 64; i++) {
++        SampleSlot *e = &t[(h + (uint64_t)i) & (NSAMPLE - 1)];
++        if (e->key == k) { e->n++; return; }
++        if (!e->key) { e->key = k; e->n = 1; return; }
++    }
++}
++static int sample_cmp(const void *a, const void *b) { const SampleSlot *x = a, *y = b; return y->n > x->n ? 1 : y->n < x->n ? -1 : 0; }
++static void sample_dump(const char *what, SampleSlot *t, uint32_t total, uint32_t tid) {
++    static SampleSlot tmp[NSAMPLE];
++    memcpy(tmp, t, sizeof tmp); memset(t, 0, sizeof tmp);
++    qsort(tmp, NSAMPLE, sizeof *tmp, sample_cmp);
++    char line[2048]; int o = snprintf(line, sizeof line, "[sample] tid %u %s (%u samples):", tid, what, total);
++    for (int i = 0; i < 28 && tmp[i].n && o < 1900; i++) o += snprintf(line + o, sizeof line - (size_t)o, " %llx:%u", (unsigned long long)tmp[i].key, tmp[i].n);
++    rt_log("%s\n", line);
++}
++static void host_dump(void) {   // one line per thread: its 16 most frequent calls of the last 15 s
++    static SampleSlot tmp[NHOSTCALL];
++    for (int i = 0; i < NHOSTCALL; i++) {
++        tmp[i].key = __atomic_load_n(&host_calls[i].key, __ATOMIC_RELAXED);
++        tmp[i].n = __atomic_exchange_n(&host_calls[i].n, 0, __ATOMIC_RELAXED);
++    }
++    qsort(tmp, NHOSTCALL, sizeof *tmp, sample_cmp);
++    uint32_t tids[96]; int nt = 0;
++    for (int i = 0; i < NHOSTCALL && tmp[i].n && nt < 96; i++) {
++        uint32_t t = (uint32_t)(tmp[i].key >> 53), seen = 0;
++        for (int k = 0; k < nt; k++) seen |= tids[k] == t;
++        if (!seen) tids[nt++] = t;
++    }
++    for (int k = 0; k < nt; k++) {
++        char line[3072]; int o = snprintf(line, sizeof line, "[sample] tid %u calls (15 s):", tids[k] << 2), shown = 0;
++        for (int i = 0; i < NHOSTCALL && tmp[i].n && shown < 16 && o < 2900; i++) {
++            if ((uint32_t)(tmp[i].key >> 53) != tids[k]) continue;
++            uint32_t idx = (uint32_t)((tmp[i].key >> 40) & 0x1FFF) - 1;
++            const char *nm = idx < (uint32_t)nhost && hostfns[idx].name ? hostfns[idx].name : "?";
++            if (!strncmp(nm, "I_", 2)) nm += 2;
++            o += snprintf(line + o, sizeof line - (size_t)o, " %s@%llx:%u", nm, (unsigned long long)(tmp[i].key & 0xFFFFFFFFFFull), tmp[i].n);
++            shown++;
++        }
++        rt_log("%s\n", line);
++    }
++}
++// Whole call chains of the main thread (its current function, then the return addresses on its stack): the frame
++// work besides the frame limiter, down to the step that runs it. rt_guest_stack is in handles.c (patch 0007).
++int rt_guest_stack(CPU *c, uint64_t *out, int max);
++#define NSIG 2048
++typedef struct { uint64_t key; uint32_t n, len; uint64_t a[14]; } SigSlot;
++static SigSlot sigs[NSIG];
++static void sig_add(CPU *c) {
++    uint64_t a[14] = { c->fn };
++    int k = 1 + rt_guest_stack(c, a + 1, 13);
++    uint64_t h = 1469598103934665603ull;
++    for (int i = 0; i < k; i++) h = (h ^ a[i]) * 1099511628211ull;
++    if (!h) h = 1;
++    for (uint64_t i = 0; i < 64; i++) {
++        SigSlot *e = &sigs[(h + i) & (NSIG - 1)];
++        if (e->key == h) { e->n++; return; }
++        if (!e->key) { e->key = h; e->n = 1; e->len = (uint32_t)k; memcpy(e->a, a, sizeof a); return; }
++    }
++}
++static int sig_cmp(const void *a, const void *b) { const SigSlot *x = a, *y = b; return y->n > x->n ? 1 : y->n < x->n ? -1 : 0; }
++static void sig_dump(uint32_t tid) {
++    static SigSlot tmp[NSIG];
++    memcpy(tmp, sigs, sizeof tmp); memset(sigs, 0, sizeof sigs);
++    qsort(tmp, NSIG, sizeof *tmp, sig_cmp);
++    for (int i = 0; i < 30 && tmp[i].n; i++) {
++        char line[512]; int o = snprintf(line, sizeof line, "[sample] tid %u chain %u:", tid, tmp[i].n);
++        for (uint32_t k = 0; k < tmp[i].len && o < 480; k++) o += snprintf(line + o, sizeof line - (size_t)o, "%s%llx", k ? "<" : " ", (unsigned long long)tmp[i].a[k]);
++        rt_log("%s\n", line);
++    }
++}
++static void *sampler(void *p) {
++    (void)p;
++    uint32_t total = 0, tid = 0;
++    uint64_t last = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
++    for (;;) {
++        usleep(1000);
++        CPU *c = ncpus > 0 ? all_cpus[0] : NULL;
++        if (c && c->gsbase) {
++            tid = rd32(c->gsbase + 0x48);
++            sample_add(sample_fn, c->fn);
++            sig_add(c);
++            for (uint64_t q = c->rsp; q >= c->stack_lo && q < c->stack_hi && q < c->rsp + 0x400; q += 8) {
++                uint64_t v = rd64(q);
++                if (v >= gimage_base + 0x1000 && v < gimage_base + gimage_size) { sample_add(sample_ret, v); break; }
++            }
++            total++;
++        }
++        uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
++        if (total && now - last >= 15000000000ull) {
++            sample_dump("functions", sample_fn, total, tid);
++            sample_dump("callers", sample_ret, total, tid);
++            sig_dump(tid);
++            host_dump();
++            total = 0; last = now;
++        }
++    }
++    return NULL;
++}
++__attribute__((constructor)) static void sampler_start(void) {
++    const char *e = getenv("RT_SAMPLE");
++    if (e && *e == '0') return;
++    pthread_t t; pthread_create(&t, NULL, sampler, NULL);
++}
++
+ // getenv("<env_prefix>_<name>"): the game's environment settings (game.h)
+ #include "game.h"
+ const char *rt_game_env(const char *name) {

@@ -71,8 +71,20 @@ static void disp_init(void) {
             if (k && k * p <= d->capw) add_mode(d, k * p, k * q, d->hz);
         }
     }
+    // The standard modes a Windows GPU driver lists for any monitor (scaled): an iPad's own aspect ratio (605:417
+    // on an 11" iPad Pro) gets no ladder above, and Sekiro only accepts 16:9 modes. With none, its mode list was
+    // empty and it read [list + 0x110] from a NULL begin. Each at 60 Hz and at the screen's rate.
+    {
+        static const uint16_t std_modes[][2] = { { 1280, 720 }, { 1600, 900 }, { 1920, 1080 }, { 2560, 1440 },
+            { 1280, 800 }, { 1440, 900 }, { 1680, 1050 }, { 1920, 1200 }, { 1024, 768 }, { 1280, 960 }, { 1600, 1200 } };
+        for (size_t i = 0; i < sizeof std_modes / sizeof *std_modes; i++) {
+            add_mode(d, std_modes[i][0], std_modes[i][1], d->hz);
+            if (d->hz != 60) add_mode(d, std_modes[i][0], std_modes[i][1], 60);
+        }
+    }
     d->nw = d->w; d->nh = d->h;
     add_mode(d, d->w, d->h, d->hz);
+    if (d->hz != 60) add_mode(d, d->w, d->h, 60);
     qsort(d->modes, d->nmodes, sizeof(Mode), mode_cmp);
     rt_log("[display] DISPLAY1: %ux%u @ %u Hz primary, %d modes\n", d->w, d->h, d->hz, d->nmodes);
     if (getenv("RT_LIST_MODES")) for (int i = 0; i < d->nmodes; i++) rt_log("[display]   %ux%u @ %u\n", d->modes[i].w, d->modes[i].h, d->modes[i].hz);

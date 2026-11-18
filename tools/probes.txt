@@ -1,0 +1,2 @@
+# Debug probes for sekiro.exe: C run before the guest instruction (translator --probes; C.<reg> are the registers).
+# "<address> <C statement>" lines; none at the moment (the GXInitialize ones found the D3DGetBlobPart stub, fixed).

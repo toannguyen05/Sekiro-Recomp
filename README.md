@@ -5,8 +5,10 @@ An experimental port of Sekiro: Shadows Die Twice (Steam, x86-64 Windows) to iOS
 [DOOM-Recomp](https://github.com/NightSightProductions/DOOM-Recomp) runs DOOM (2016). The iOS layer in
 `ios/runtime` comes from DOOM-Recomp's iOS port (PR #4). Everything here builds on Windows; no Mac is needed.
 
-**This is not a playable port.** Graphics (DirectX 11) aren't implemented. Personal use only: the build contains
-code translated from your copy of the game, so don't share the .ipa, `gen*/`, or the unpacked exe.
+**The game plays** on an iPad Pro M4 (iPadOS 27.0.1): menus, a new game, maps, controller input. It runs at about
+30–40 fps at 1280x960–1600x900 with the lowest settings, with hitches when new shaders compile. Personal use
+only: the build contains code translated from your copy of the game, so don't share the .ipa, `gen*/`, or the
+unpacked exe.
 
 ## Milestones
 
@@ -14,76 +16,87 @@ code translated from your copy of the game, so don't share the .ipa, `gen*/`, or
 |---|---|---|
 | M0 | A translatable exe: Steam's `sekiro.exe` is encrypted by SteamStub (`.bind` section, `.text` entropy 8.0). Unpack it with Steamless. | done |
 | M1 | Translate and compile the CPU side for iOS arm64. | done: 237,006 functions, 0 translator errors |
-| M2 | Boot on the device up to graphics: data files, Oodle, FMOD and Steam initialize, then `CreateDXGIFactory` / `D3D11CreateDevice` are reached and fail cleanly. | **done** (see below) |
-| M3 | DirectX 11 on Vulkan (DXVK built natively for iOS) on KosmicKrisp. | not started; the hard part (plan below) |
-| M4 | Touch controls, performance, game-specific patches. | |
+| M2 | Boot on the device up to graphics: data files, Oodle, FMOD and Steam initialize, then `D3D11CreateDevice` is reached. | done |
+| M3 | DirectX 11 through DXVK on KosmicKrisp (Vulkan on Metal), up to gameplay. | **done** (see below) |
+| M4 | Performance, touch controls, game-specific patches. | in progress |
 
-## M2 result (iPad Pro M4, iPadOS 27.0.1)
-The game boots up to graphics in about a second:
-- the CRT;
-- offline Steam (`SteamAPI_Init`);
-- the engine's job and work pools (`FD4JobWorker`, `EzWorkPool`) and the cheat-detection thread;
-- `CreateDXGIFactory`, then the game window;
-- the resource threads (`Core.Res.*`);
-- RSA decryption of the archive headers;
-- the level-load threads (`LoadProcess_M1`–`M5`);
-- **`D3D11CreateDevice`**, then the render thread (`GXRenderThread`).
+## How the graphics work (M3)
+DXVK isn't rebuilt for iOS. Its Windows release DLLs (DXVK 2.7.1, MinGW/UCRT) are translated like the game's own
+DLLs and loaded as modules:
+- `dxgi.dll` at 0x146000000 and `d3d11.dll` at 0x146400000, mapped from the app bundle (`RT_MODULE_DIR`,
+  framework patch `0003`), which also runs their TLS callbacks.
+- `src/ucrt.c` is the UCRT they import (`api-ms-win-crt-*`): heap, strings, stdio on host files, locale, threads.
+- Their Vulkan calls go through the framework's `vulkan-1` thunks to KosmicKrisp. `ios/runtime/vk_ios.c` is the
+  Vulkan loader: it loads the KosmicKrisp dylib from `Frameworks/` and adds what DXVK needs from a loader or a
+  driver:
+  - no layers (DXVK enumerates them first);
+  - `fillModeNonSolid` and `VK_KHR_pipeline_library` reported but not requested (KosmicKrisp has neither; DXVK
+    only needs them for wireframe and for graphics pipeline libraries, which it doesn't use here);
+  - KosmicKrisp's driver ID reported as Honeykrisp's, so DXVK uses its path for tile-based GPUs (see M4);
+  - every pipeline compile over 50 ms logged, with totals.
+- `D3DGetBlobPart` and `ID3DBlob` (`src/sekiro_win32.c`) pull the input signatures out of the game's built-in
+  shaders. GX initialization failed without them.
 
-It then crashes on the main thread reading `[[0x143f3b400] + 0xa0] + 0x110`: a graphics object that the failed
-device creation left NULL. That is the expected end of M2.
-
-The only unimplemented import called on the way is `SteamAPI_RestartAppIfNecessary`, which correctly returns 0.
-
-The device runs needed these fixes, all in this repository:
+The device runs on the way to gameplay needed these fixes:
 
 | Run | Stopped at | Fix |
 |---|---|---|
-| 1 | abort after a thread ended | `FreeLibraryAndExitThread` and four more imports |
-| 2 | hang: main thread waiting for an exited thread | framework patch `0002` (`ExitThread`) |
-| 3 | "call to untranslated code" in OpenSSL | inner entries (translator fix 2) |
-| 4 | Dantelion heap panic during RSA | native `bn_mul_mont` |
-| 5 | NULL graphics object after `D3D11CreateDevice` failed | M2 reached; graphics are M3 |
+| 1 | indirect call to an unknown address in `dxgi`'s DllMain | GCC static constructors and switch tables (translator fixes 2, 4) |
+| 2 | NULL `vkEnumerateInstanceLayerProperties` | `vk_ios.c` reports no layers |
+| 3 | DXVK: "No adapters found" | `fillModeNonSolid` and `VK_KHR_pipeline_library` (above) |
+| 4 | crash: GXInitialize failed | `D3DGetBlobPart` + `ID3DBlob` |
+| 5 | a switch with a case in GCC's cold section | translator fix 4 (cold cases, `call_ind` default) |
+| 6 | black screen at 60 fps, nothing loading | OpenSSL's vpaes AES decrypted the archive headers wrong (translator fix 5) |
+| 7 | `ExitProcess(3)` (abort) | CryptoAPI SHA-1 (`CryptCreateHash` and the rest) |
+| 8 | indirect call into the middle of a function (Scaleform) | translator fix 6 |
+| 9 | abort in `RtlUnwindEx` when entering a map | `setjmp`/`longjmp` (translator fix 7, native `longjmp`) |
 
-## M3 plan (graphics)
-KosmicKrisp at the pinned Mesa commit already advertises most of what DXVK's D3D11 needs:
-- features: `geometryShader`, `tessellationShader`, `dualSrcBlend`, `multiViewport`, `shaderCullDistance`,
-  `robustBufferAccess2`/`nullDescriptor`, `depthClipEnable`, BC textures (where the GPU has them);
-- extensions: `EXT_robustness2`, `vertex_attribute_divisor`, `depth_clip_enable`, `KHR_maintenance5`/`6`,
-  `EXT_extended_dynamic_state3`, `shader_stencil_export`.
+## M4: performance
+Measured with the Metal HUD at the lowest settings: about 33 fps with 33.7 ms of GPU time per frame before the
+work below; 29–40 fps after it. Done so far:
+- **DXVK's tiler path.** DXVK 2.7.1 enables its path for tile-based GPUs (render pass load/store ops kept, no
+  submission in the middle of a pass, render passes in primary command buffers) by driver, for Honeykrisp (Mesa on
+  Apple GPUs under Linux) but not KosmicKrisp. `vk_ios.c` reports KosmicKrisp's driver ID as Honeykrisp's.
+- **A pipeline cache.** KosmicKrisp created neither the device's implicit pipeline cache nor a disk cache, so
+  every pipeline was compiled from scratch, on every launch. DOOM-Recomp's `ios/patches/mesa/0002` adds both;
+  `boot_ios.m` puts the disk cache in `Library/Caches/mesa_shader_cache`. Without graphics pipeline libraries DXVK
+  compiles a pipeline when a draw first needs it, so the first time a scene shows up it still hitches.
+- **Game Mode** (`LSSupportsGameMode` in `ios/app/Info.plist`) and user-initiated QoS for the game's threads
+  (framework patch `0009`; the main thread is user-interactive).
+- The diagnostics are off unless `SEKIRO_DIAG=1` (below).
 
-Missing: `EXT_transform_feedback` (only D3D11 stream output), plus some optional extensions.
+Known costs: the translated code's memory ordering (every aligned guest access is an acquire load or release
+store), KosmicKrisp's command encoding (the Metal HUD reports a high CPU encoding cost), and first-time pipeline
+compiles.
 
-The work:
-1. Build DXVK's `d3d11` and `dxgi` natively for iOS arm64 (dxvk-native). Add a WSI backend that turns the
-   game's window into the CAMetalLayer surface the framework already creates for Vulkan games.
-2. A COM thunk layer. The game calls D3D11/DXGI methods through vtables with the Win64 convention, from
-   translated code. Each interface needs guest-callable vtables of thunks: Win64 arguments from the CPU state, a
-   call to the DXVK object, and interface pointers wrapped and unwrapped. These would be generated from the
-   headers, as `framework/tools/gen_vk.py` does for Vulkan.
-3. Route `CreateDXGIFactory`/`D3D11CreateDevice` (`src/sekiro_win32.c`) to it.
-4. Embed the KosmicKrisp dylib (`VULKAN_DYLIB=`), already built by DOOM-Recomp's workflow.
-
-## What M2 contains
-- `src/game.c` holds the game settings (`RtGame`). `.image` loads the unpacked exe that is bundled in the app,
-  so the device only needs the normal Steam folder.
-- `src/sekiro_win32.c` holds the imports the runtime lacks:
-  - D3D11/DXGI stubs that log `[sekiro] M2 reached` and fail like a PC without a DirectX 11 GPU.
-  - AMD AGS reports "no AMD driver".
-  - ws2_32 imports by ordinal are forwarded to the runtime's wsock32 code. Ordinals 10–12 differ between the two DLLs.
-  - SysAllocString and SysFreeString (oleaut32 by ordinal).
-  - Random numbers, locale, time, disk space, CommandLineToArgvW and a few others.
+## What the port contains
+- `src/game.c` holds the game settings (`RtGame`). `.image` loads the unpacked exe that is bundled in the app, so
+  the device only needs the normal Steam folder.
+- `src/sekiro_win32.c` holds the imports the runtime lacks: `D3DGetBlobPart`, CryptoAPI hashes, AMD AGS ("no AMD
+  driver"), ws2_32 imports by ordinal, `SysAllocString`/`SysFreeString`, random numbers, locale, time, disk space,
+  `CommandLineToArgvW`, the Win32 calls DXVK makes, and a few others.
+- `src/sekiro_native.c` and `src/sekiro_setjmp.c` replace guest functions with native code (`tools/native.txt`):
+  - OpenSSL's `bn_mul_mont` (CIOS Montgomery multiplication, checked against a big-integer reference);
+  - MSVC's `longjmp` (below).
 - `ios/runtime/boot_ios.m` is DOOM's, made game-agnostic. It loads `rt_game.image` from the bundle and refuses an
   exe whose SizeOfImage doesn't match the translation.
-- `ios/windows/recomp_win.py` runs the translator on Windows. It applies two translator fixes, both worth
-  sending upstream:
-  - Capstone 5 puts `loop` in the `branch_relative` group, not `jump`. Loop targets got no label, so two
-    OpenSSL functions failed to compile.
-  - Branch targets that lie inside another function's `.pdata` range become extra entries (203 in the exe).
-    Hand-written assembly jumps into the middle of other functions, such as OpenSSL's `bn_mul_mont` into
-    `bn_mul4x_mont`. Before the fix this gave "call to untranslated code".
-- `src/sekiro_native.c` (`tools/native.txt`) replaces OpenSSL's `bn_mul_mont` with native C. It uses CIOS
-  Montgomery multiplication, checked against a big-integer reference. With the translated assembly, the game's
-  heap panicked ("block not in use passed to Free") during its RSA work at startup.
+- `ios/windows/recomp_win.py` runs the translator on Windows (spawned workers instead of fork) and applies
+  translator fixes, all worth sending upstream:
+  1. Capstone 5 puts `loop` in the `branch_relative` group, not `jump`: loop targets got no label.
+  2. Code addresses inside another function's `.pdata` range (branch and `lea` targets, relocated pointers)
+     become extra entries. Hand-written assembly jumps into the middle of other functions (OpenSSL), and GCC's
+     static constructors are thunks with no `.pdata` of their own (DXVK).
+  3. `tzcnt` with its own semantics (DXVK, GCC's `__builtin_ctz`).
+  4. GCC switch tables (`lea B,[rip+T]; movsxd r,[B+I*4]; add r,B; jmp r`), cases in GCC's cold section, and a
+     switch default through `call_ind`.
+  5. No ABI trim in OpenSSL's assembly. The register cache doesn't reload callee-saved registers after a call,
+     but `_vpaes_preheat` returns its constants in xmm9-xmm15: vpaes AES computed wrong blocks, the archive
+     headers (AES-encrypted DCX) decrypted to garbage and nothing loaded. Checked on the PC against FIPS-197
+     (the translated functions built as a Windows DLL and run with ctypes).
+  6. An MSVC switch whose dispatch (`add r,B; jmp r`) became a function of its own: its table load is read from
+     the bytes just before it.
+  7. `setjmp`/`longjmp`: each call of the CRT's `_setjmp` also does a host `_setjmp` in the calling function's
+     frame, and the native `longjmp` jumps back there and reloads the guest registers from the `jmp_buf`.
 - Translated DLLs, each rebased into the guest strip claimed at startup (0x140000000–0x158000000; the exe image
   ends at 0x14429f000):
 
@@ -93,42 +106,49 @@ The work:
   | fmod_event64 | 0x145400000 |
   | oo2core_6_win64 | 0x145800000 |
   | bink2w64 | 0x145c00000 (`--no-abi-trim`, `RT_TSO=0`; the same file as DOOM's) |
+  | dxgi (DXVK 2.7.1) | 0x146000000 |
+  | d3d11 (DXVK 2.7.1) | 0x146400000 |
 
   `steam_api64` is handled by the runtime's Steam layer, which runs offline on iOS.
 - Framework fixes are applied at build time to copies in `ios/build/`; the submodule stays unmodified:
   - `0001`: iOS guest strip (from DOOM).
-  - `0002`: `ExitThread` signals the thread's handle. Without it, a wait on a thread ended by the CRT's
-    `_endthreadex` never returned, and Sekiro hung at startup. Worth sending upstream.
-  - `rt_backtrace` covers the whole image.
-  - The watchdog (`[watchdog]` lines: what each guest thread runs or waits for) runs every 15 s.
-- Any other import the game calls logs `[rt] unimplemented import <name>` once and returns 0.
-- C++/SEH exceptions are not supported by the runtime. `RaiseException` logs a backtrace and aborts.
+  - `0002`: `ExitThread` signals the thread's handle (a wait on a thread ended by `_endthreadex` never returned).
+  - `0003`: module DLLs from the app bundle first, checked against the translated file; TLS callbacks.
+  - `0004`: `GetEnvironmentVariable` passes DXVK its `DXVK_*` settings.
+  - `0005`: failed `CreateFile` calls are logged with their Windows and host paths.
+  - `0009`: QoS for the game's threads; `SetThreadDescription` names the host thread.
+  - Diagnostics, only with `SEKIRO_DIAG=1`: `0006` (what the main thread runs, by call chain, and every thread's
+    native calls), `0007` (the objects threads poll, who made them, how often they were set), `0008` (files
+    opened, and every read with its offset).
+  - `rt_backtrace` covers the whole image; the watchdog (`[watchdog]` lines) runs every 60 s (15 s with
+    `SEKIRO_DIAG=1`).
+- C++/SEH exceptions are not supported by the runtime: `RaiseException` and `RtlUnwindEx` log a backtrace and abort.
 
 ## Build (Windows, Git Bash)
 Setup, as for DOOM-Recomp's `ios/windows`:
 - the TheosWin toolchain in `~/.theos/toolchain/windows/iphone` and `~/.theos/sdks/iPhoneOS26.5.sdk`;
 - Python 3;
-- `git submodule update --init`.
+- `git submodule update --init`;
+- the KosmicKrisp dylib built by DOOM-Recomp's "KosmicKrisp for iOS" workflow (with its `ios/patches/mesa/0002`),
+  in `../DOOM-Recomp/ios/build/` or given as `VULKAN_DYLIB=`.
 
 Then run:
 ```
 bash ios/windows/build-ipa.sh "C:/Program Files (x86)/Steam/steamapps/common/Sekiro"
 ```
 The script expects `sekiro.exe.unpacked.exe` (from Steamless) in the game folder, or `UNPACKED_EXE=...`. It
-checks every input file against the version the port was made from.
+checks every input file against the version the port was made from, and downloads DXVK 2.7.1 (checked by hash).
 
 Options (environment variables):
 - `BUNDLE_ID`: the app's bundle identifier.
 - `JOBS`: the number of parallel compiles.
-- `VULKAN_DYLIB`: the KosmicKrisp dylib, to embed. Not needed until M3.
+- `VULKAN_DYLIB`: the KosmicKrisp dylib to embed.
+- `SEKIRO_DIAG=1`: the diagnostics build (framework patches `0006`–`0008`).
 
-## Test M2
+## Test
 1. Install `ios/build/Sekiro.ipa` with iloader (Import IPA).
 2. Copy the Sekiro game folder (about 14 GB) into the app's `Documents/Sekiro`. On Windows, use Apple Devices,
    then Files. The steamless exe doesn't need to be on the device.
-3. Open the app and wait until it quits or stops responding. Then get `Documents/Sekiro-recomp.log`. With
-   the device on USB, `bash ios/windows/device-log.sh` pulls the log and the app's crash reports into
-   `ios/build/device/` (it uses pymobiledevice3).
-   - M2 is reached when the log has a `[sekiro] M2 reached` line.
-   - If it doesn't, the last lines show what to fix next: unimplemented imports, an exception backtrace, a
-     `bad_insn`, or a missing function.
+3. Play. With the device on USB, `bash ios/windows/device-log.sh` pulls `Documents/Sekiro-recomp.log`, DXVK's
+   logs (`Documents/Sekiro/sekiro_d3d11.log`, `sekiro_dxgi.log`) and the app's crash reports into
+   `ios/build/device/` (it uses pymobiledevice3). The log is rewritten at each launch.

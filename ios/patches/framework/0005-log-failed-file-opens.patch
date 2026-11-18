@@ -1,0 +1,24 @@
+--- a/runtime/files.c	2026-11-18 15:56:23.851324400 +0700
++++ b/runtime/files.c	2026-11-18 18:28:38.814674100 +0700
+@@ -238,7 +238,10 @@
+     char *h = NULL;
+     if (win && !strncmp(win, "\\\\.\\", 4) && strcasecmp(win, "\\\\.\\NUL")) set_last_error(ERR_FILE_NOT_FOUND);   // devices
+     else h = host_path(win);
+-    if (!h) { free(win); RET(INVALID_HANDLE); return; }
++    if (!h) {
++        rt_log("[files] CreateFile(%s): no host path (error %u)\n", win ? win : "(null)", get_last_error());
++        free(win); RET(INVALID_HANDLE); return;
++    }
+ 
+     int rd = (access & (GENERIC_READ | GENERIC_ALL | FILE_READ_DATA)) != 0;
+     int wr = (access & (GENERIC_WRITE | GENERIC_ALL | FILE_WRITE_DATA | FILE_APPEND_DATA)) != 0;
+@@ -267,6 +270,9 @@
+     RET(h_new(o));
+     return;
+ fail:
++    // a failed open is often why a game stalls (it waits for data that never arrives): say which and why
++    rt_log("[files] CreateFile(%s -> %s, access 0x%x, disposition %u) failed: error %u\n", win ? win : "(null)", h,
++           access, disp, get_last_error());
+     free(h); free(win);
+     RET(INVALID_HANDLE);
+ }

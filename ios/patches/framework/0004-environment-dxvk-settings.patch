@@ -1,0 +1,34 @@
+--- a/runtime/kernel32.c	2026-11-18 15:27:02.375455900 +0700
++++ b/runtime/kernel32.c	2026-11-18 15:27:02.433542200 +0700
+@@ -372,8 +372,29 @@
+ static const uint16_t env_block[] = { 0, 0 };
+ void I_kernel32_dll_GetEnvironmentStringsW(CPU *c) { RET(G(env_block)); }
+ void I_kernel32_dll_FreeEnvironmentStringsW(CPU *c) { RET(1); }
+-void I_kernel32_dll_GetEnvironmentVariableA(CPU *c) { set_last_error(203); RET(0); }
+-void I_kernel32_dll_GetEnvironmentVariableW(CPU *c) { set_last_error(203); RET(0); }
++// GetEnvironmentVariable(name, buf, size): only DXVK's settings (DXVK_*) come from the process environment, so a
++// game never sees host paths; anything else is not set. Too small a buffer gives the size needed, terminator included.
++static const char *env_shared(const char *name) { return !strncmp(name, "DXVK_", 5) ? getenv(name) : NULL; }
++void I_kernel32_dll_GetEnvironmentVariableA(CPU *c) {
++    const char *v = A0 ? env_shared(PTR(A0)) : NULL;
++    if (!v) { set_last_error(203); RET(0); return; }
++    size_t n = strlen(v);
++    if ((uint32_t)A2 <= n) { RET(n + 1); return; }
++    memcpy(PTR(A1), v, n + 1);
++    RET(n);
++}
++void I_kernel32_dll_GetEnvironmentVariableW(CPU *c) {
++    char *name = A0 ? w16_to_utf8(PTR(A0)) : NULL;
++    const char *v = name ? env_shared(name) : NULL;
++    free(name);
++    if (!v) { set_last_error(203); RET(0); return; }
++    uint16_t *w = utf8_to_w16(v);
++    size_t n = w16len(w);
++    if ((uint32_t)A2 <= n) { free(w); RET(n + 1); return; }
++    memcpy(PTR(A1), w, 2 * (n + 1));
++    free(w);
++    RET(n);
++}
+ void I_kernel32_dll_SetEnvironmentVariableA(CPU *c) { RET(1); }
+ void I_kernel32_dll_SetEnvironmentVariableW(CPU *c) { RET(1); }
+ void I_kernel32_dll_GetACP(CPU *c) { RET(65001); }

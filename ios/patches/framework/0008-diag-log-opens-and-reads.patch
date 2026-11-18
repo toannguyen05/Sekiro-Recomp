@@ -1,0 +1,32 @@
+--- a/runtime/files.c
++++ b/runtime/files.c
+@@ -263,6 +263,11 @@
+     }
+     int fd = open(h, of, 0644);
+     if (fd < 0) { set_last_error(errno_err(errno, h)); goto fail; }
++    {   // the first opens, to see what a game reads (RT_LOG_OPENS=n: how many; default 400)
++        static int logged, limit = -1;
++        if (limit < 0) { const char *e = getenv("RT_LOG_OPENS"); limit = e ? atoi(e) : 400; }
++        if (logged < limit) { logged++; rt_log("[files] open %s (access 0x%x, disposition %u)\n", win ? win : "(null)", access, disp); }
++    }
+     HObj *o = h_alloc(HT_FILE);
+     o->fd = fd; o->fflags = flags; o->name = h; o->close = file_close;
+     set_last_error(existed && (disp == 2 || disp == 4) ? ERR_ALREADY_EXISTS : 0);
+@@ -320,6 +325,17 @@
+         if (ovl) ovl_done(ovl, 0xC0000001u, 0);
+         set_last_error(e); RET(0); return;
+     }
++    if (!wr) {   // the first 3000 reads, then every 1024th, with the running total: what a game reads, and from where
++        static uint64_t nreads, nbytes;
++        uint64_t k = __atomic_add_fetch(&nreads, 1, __ATOMIC_RELAXED), tot = __atomic_add_fetch(&nbytes, (uint64_t)r, __ATOMIC_RELAXED);
++        if (k <= 3000 || !(k & 1023)) {
++            const char *nm = o && o->name ? (strrchr(o->name, '/') ? strrchr(o->name, '/') + 1 : o->name) : "?";
++            // the file offset read from: the OVERLAPPED's for an overlapped handle, else the file pointer before it
++            int64_t at = off >= 0 ? off : (int64_t)lseek(fd, 0, SEEK_CUR) - r;
++            rt_log("[files] read #%llu %s: %u at %lld%s -> %lld (total %llu bytes)\n", (unsigned long long)k, nm, n, (long long)at,
++                   ovl ? (o && (o->fflags & FLAG_OVERLAPPED) ? " async" : " ovl") : "", (long long)r, (unsigned long long)tot);
++        }
++    }
+     if (pdone) wr32(pdone, (uint32_t)r);
+     if (ovl) {
+         if (!wr && r == 0 && n) { ovl_done(ovl, 0xC0000011u, 0); set_last_error(ERR_HANDLE_EOF); RET(0); return; }   // STATUS_END_OF_FILE

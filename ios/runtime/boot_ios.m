@@ -9,6 +9,7 @@
 #include <limits.h>
 #include <mach-o/dyld.h>
 #include <pthread.h>
+#include <pthread/qos.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -102,6 +103,9 @@ static void start_game(void) {
     pthread_attr_t at;
     pthread_attr_init(&at);
     pthread_attr_setstacksize(&at, 64u << 20);
+    // the game's main thread is what the frame waits on: the scheduler's highest class (patch 0009 gives the
+    // threads it creates user-initiated)
+    pthread_attr_set_qos_class_np(&at, QOS_CLASS_USER_INTERACTIVE, 0);
     pthread_t t;
     pthread_t pm; pthread_create(&pm, NULL, perf_thread, NULL); pthread_detach(pm);
     if (pthread_create(&t, &at, game_thread, NULL)) rt_log("[boot] cannot start the game thread\n");
@@ -140,6 +144,16 @@ static int is_game_dir(const char *d) {
     setvbuf(stderr, NULL, _IONBF, 0);
     { NSString *d0 = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject; freopen(log_path(d0).fileSystemRepresentation, "w", stderr); setvbuf(stderr, NULL, _IONBF, 0); fprintf(stderr, "[boot] launched, strip claimed: %d\n", rt_guest_strip_claimed()); }
     { char exe[PATH_MAX]; uint32_t n = sizeof exe; if (!_NSGetExecutablePath(exe, &n)) setenv("RT_VULKAN_LIB", exe, 0); }   // vk_ios.c
+    // translated DLLs the app ships (DXVK's d3d11/dxgi) are mapped from the bundle (framework patch 0003)
+    setenv("RT_MODULE_DIR", NSBundle.mainBundle.resourcePath.fileSystemRepresentation, 0);
+    setenv("RT_LIST_MODES", "1", 0);   // log the display modes offered to the game (display_ios.c)
+    setenv("DXVK_LOG_LEVEL", "warn", 0);   // DXVK's logs (sekiro_d3d11.log, sekiro_dxgi.log in the game folder): warnings and errors
+    // KosmicKrisp's on-disk shader cache (DOOM-Recomp ios/patches/mesa/0002): compiled pipelines kept across launches,
+    // in Library/Caches (the system may clear it when the device runs low on space, never while the app runs)
+    {
+        NSString *caches = NSSearchPathForDirectoriesInDomains(NSCachesDirectory, NSUserDomainMask, YES).firstObject;
+        setenv("MESA_SHADER_CACHE_DIR", [caches stringByAppendingPathComponent:@"mesa_shader_cache"].fileSystemRepresentation, 0);
+    }
     NSString *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
     if (getenv("RT_LOG_FILE")) freopen(log_path(docs).fileSystemRepresentation, "w", stderr);
     self.window = [[UIWindow alloc] initWithWindowScene:(UIWindowScene *)scene];

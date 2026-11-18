@@ -1,0 +1,57 @@
+--- a/runtime/rt.c	2026-11-18 14:45:07.721458800 +0700
++++ b/runtime/rt.c	2026-11-18 15:57:42.029025900 +0700
+@@ -306,9 +306,30 @@
+ #endif
+     void *p = mmap(want, m->size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | (in_seg ? MAP_FIXED : 0), -1, 0);
+     if (p != want) { rt_log("[rt] cannot map %s at 0x%llx (got %p)\n", m->name, (unsigned long long)m->base, p); if (p != MAP_FAILED) munmap(p, m->size); return 0; }
+-    FILE *f = fopen(host_path, "rb");
+-    if (!f) { rt_log("[rt] %s: %s not found\n", m->name, host_path); return 0; }
++    // The DLL file: the app's own copy first ($RT_MODULE_DIR/<name>.dll, for DLLs the app ships rather than the
++    // game, such as a D3D implementation), else the game folder's. Either way it must be the file the code was
++    // translated from: a different DLL of the same name (a mod's d3d11/dxgi) is refused, not mapped under it.
++    FILE *f = NULL; char alt[1024] = "";
++    if (getenv("RT_MODULE_DIR")) {
++        snprintf(alt, sizeof alt, "%s/%s.dll", getenv("RT_MODULE_DIR"), m->name);
++        if ((f = fopen(alt, "rb"))) rt_log("[rt] %s: from %s\n", m->name, alt);
++    }
++    const char *path = f ? alt : host_path;
++    if (!f && host_path) f = fopen(host_path, "rb");
++    if (!f) { rt_log("[rt] %s: %s not found\n", m->name, host_path ? host_path : "?"); return 0; }
+     if (fread(p, 1, 0x1000, f) != 0x1000) { fclose(f); return 0; }
++    {   // the headers must describe the translated image: SizeOfImage, and each section's address and file range
++        uint32_t pe = rd32(m->base + 0x3C);
++        int ok = pe + 0x108 <= 0x1000 && rd32(m->base + pe) == 0x00004550 && rd32(m->base + pe + 0x18 + 0x38) == (uint32_t)m->size
++                 && rd16(m->base + pe + 6) == (uint16_t)m->nsections;
++        uint64_t sh = m->base + pe + 0x18 + rd16(m->base + pe + 0x14);
++        for (int i = 0; ok && i < m->nsections; i++, sh += 40) {
++            const GSection *sc = &m->sections[i];
++            ok = sh + 40 <= m->base + 0x1000 && rd32(sh + 12) == (uint32_t)(sc->va - m->base) && rd32(sh + 20) == sc->fo
++                 && rd32(sh + 16) == sc->fsize;
++        }
++        if (!ok) { rt_log("[rt] %s: %s is not the DLL this app was translated from\n", m->name, path); fclose(f); return 0; }
++    }
+     for (int i = 0; i < m->nsections; i++) {
+         const GSection *sc = &m->sections[i];
+         uint32_t n = sc->fsize < sc->vsize ? sc->fsize : sc->vsize;
+@@ -320,6 +341,21 @@
+     for (int i = 0; i < m->nimports; i++) wr64(m->imports[i].slot, rt_host_fn(m->imports[i].fn, m->imports[i].name));
+     module_loaded[idx] = 1;
+     rt_log("[rt] loaded %s at 0x%llx (%d functions)\n", m->name, (unsigned long long)m->base, m->nfuncs);
++    // TLS callbacks with DLL_PROCESS_ATTACH, before the caller runs DllMain, as the Windows loader does (MinGW
++    // DLLs set up their thread-exit handling there). The TLS directory is DataDirectory[9] of the PE32+ header,
++    // checked above to be the translated file's.
++    uint64_t nt = m->base + rd32(m->base + 0x3C);
++    uint32_t tls_rva = rd32(nt + 0xD0);
++    CPU *cur = rt_cur();
++    if (tls_rva && cur) {
++        uint64_t dir = m->base + tls_rva, index_va = rd64(dir + 16), cbs = rd64(dir + 24), cb;
++        if (index_va) wr32(index_va, 0);
++        for (; cbs && (cb = rd64(cbs)); cbs += 8) {
++            uint64_t a[3] = { m->base, 1, 0 };
++            rt_log("[rt] %s: TLS callback 0x%llx\n", m->name, (unsigned long long)cb);
++            guest_call(cur, cb, 3, a);
++        }
++    }
+     return 1;
+ }
+ // An export of a translated DLL called through another module's import (the generated I_<dll>_dll_<name>

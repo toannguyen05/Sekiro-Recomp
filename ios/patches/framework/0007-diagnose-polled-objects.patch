@@ -1,0 +1,148 @@
+--- a/runtime/handles.c	2026-11-18 16:45:47.537452200 +0700
++++ b/runtime/handles.c	2026-11-18 16:46:43.352259500 +0700
+@@ -192,8 +192,13 @@
+     waiting[(tid / 4) % MAXW_T].n = 0;
+     return result;
+ }
+-void I_kernel32_dll_WaitForSingleObject(CPU *c) { uint64_t h = A0; RET(h_wait(1, &h, 0, (uint32_t)A1)); }
+-void I_kernel32_dll_WaitForSingleObjectEx(CPU *c) { uint64_t h = A0; RET(h_wait(1, &h, 0, (uint32_t)A1)); }
++static void diag_poll(CPU *c, uint64_t h);
++void I_kernel32_dll_WaitForSingleObject(CPU *c) {
++    uint64_t h = A0; uint32_t r = h_wait(1, &h, 0, (uint32_t)A1);
++    if (r == 0x102 && (uint32_t)A1 == 0) diag_poll(c, h);
++    RET(r);
++}
++void I_kernel32_dll_WaitForSingleObjectEx(CPU *c) { I_kernel32_dll_WaitForSingleObject(c); }
+ void I_kernel32_dll_WaitForMultipleObjects(CPU *c) {
+     uint32_t n = (uint32_t)A0; uint64_t hs[64];
+     for (uint32_t i = 0; i < n && i < 64; i++) hs[i] = rd64(A1 + 8 * i);
+@@ -201,14 +206,111 @@
+ }
+ void I_kernel32_dll_WaitForMultipleObjectsEx(CPU *c) { I_kernel32_dll_WaitForMultipleObjects(c); }
+ 
++// ---------------- (diagnostics) who makes, polls and sets the objects a stalled game waits on ----------------
++// Every 15 s (RT_SAMPLE=0 turns it off): the handles that threads poll (a wait with timeout 0 that finds the object
++// unsignaled), most polled first, with the polling thread's call stack, the stack that created the object, and how
++// often it was set or released since. A game that runs frames but never moves on usually polls such an object.
++#include <string.h>
++#include <unistd.h>
++extern const uint64_t gimage_base, gimage_size;
++static int is_ret_addr(uint64_t v) {   // a code address right after a call instruction (rel32 or FF /2)
++    if (v < gimage_base + 0x1000 || v >= gimage_base + gimage_size) return 0;
++    const uint8_t *b = (const uint8_t *)(uintptr_t)v;
++    if (b[-5] == 0xE8) return 1;
++    for (int k = 2; k <= 7; k++) if (b[-k] == 0xFF && (b[-k + 1] & 0x38) == 0x10) return 1;
++    return 0;
++}
++// the return addresses on a guest thread's stack, innermost first (also used by rt.c's sampler)
++int rt_guest_stack(CPU *c, uint64_t *out, int max) {
++    int k = 0;
++    for (uint64_t q = c->rsp; k < max && q >= c->stack_lo && q + 8 <= c->stack_hi && q < c->rsp + 0x4000; q += 8) {
++        uint64_t v = rd64(q);
++        if (is_ret_addr(v)) out[k++] = v;
++    }
++    return k;
++}
++#define NOBJI 8192
++typedef struct { uint64_t h; uint32_t tid, sets; int type; uint64_t made[8]; } ObjInfo;
++typedef struct { uint64_t h; uint32_t tid, n; uint64_t at[8]; } PollInfo;
++static ObjInfo obji[NOBJI];
++static PollInfo polli[512];
++static pthread_mutex_t diag_mu = PTHREAD_MUTEX_INITIALIZER;
++static ObjInfo *obj_info(uint64_t h, int add) {   // diag_mu held
++    for (uint64_t i = 0, k = (h * 0x9E3779B97F4A7C15ull) >> 51; i < NOBJI; i++) {
++        ObjInfo *o = &obji[(k + i) & (NOBJI - 1)];
++        if (o->h == h) return o;
++        if (!o->h) { if (!add) return NULL; memset(o, 0, sizeof *o); o->h = h; return o; }
++    }
++    return NULL;
++}
++static void diag_made(CPU *c, uint64_t h, int type) {
++    if (!h) return;
++    pthread_mutex_lock(&diag_mu);
++    ObjInfo *o = obj_info(h, 1);
++    if (o) { memset(o->made, 0, sizeof o->made); o->tid = rt_thread_id(); o->type = type; o->sets = 0; rt_guest_stack(c, o->made, 8); }
++    pthread_mutex_unlock(&diag_mu);
++}
++static void diag_set(uint64_t h) {
++    pthread_mutex_lock(&diag_mu);
++    ObjInfo *o = obj_info(h, 0);
++    if (o) o->sets++;
++    pthread_mutex_unlock(&diag_mu);
++}
++static void diag_poll(CPU *c, uint64_t h) {
++    uint32_t tid = rt_thread_id();
++    pthread_mutex_lock(&diag_mu);
++    PollInfo *f = NULL;
++    for (int i = 0; i < 512 && !f; i++) if (polli[i].h == h && polli[i].tid == tid) f = &polli[i];
++    for (int i = 0; i < 512 && !f; i++) if (!polli[i].h) { f = &polli[i]; f->h = h; f->tid = tid; f->n = 0; }
++    if (f) { f->n++; memset(f->at, 0, sizeof f->at); rt_guest_stack(c, f->at, 8); }
++    pthread_mutex_unlock(&diag_mu);
++}
++static int poll_cmp(const void *a, const void *b) { const PollInfo *x = a, *y = b; return y->n > x->n ? 1 : y->n < x->n ? -1 : 0; }
++static void stack_str(char *out, size_t sz, const uint64_t *a, int n) {
++    size_t o = 0; out[0] = 0;
++    for (int i = 0; i < n && a[i] && o + 20 < sz; i++) o += (size_t)snprintf(out + o, sz - o, "%s%llx", i ? "<" : "", (unsigned long long)a[i]);
++}
++static void *diag_thread(void *p) {
++    (void)p;
++    static PollInfo tmp[512];
++    static const char *tn[] = { "?", "event", "mutex", "sem", "thread", "file", "timer", "find", "other" };
++    for (;;) {
++        sleep(15);
++        pthread_mutex_lock(&diag_mu);
++        memcpy(tmp, polli, sizeof tmp); memset(polli, 0, sizeof polli);
++        pthread_mutex_unlock(&diag_mu);
++        qsort(tmp, 512, sizeof *tmp, poll_cmp);
++        for (int i = 0; i < 12 && tmp[i].n; i++) {
++            char at[200], made[200] = "?"; uint32_t sets = 0, mtid = 0; int type = 0, state = -1;
++            stack_str(at, sizeof at, tmp[i].at, 8);
++            pthread_mutex_lock(&diag_mu);
++            ObjInfo *o = obj_info(tmp[i].h, 0);
++            if (o) { stack_str(made, sizeof made, o->made, 8); sets = o->sets; mtid = o->tid; type = o->type; }
++            pthread_mutex_unlock(&diag_mu);
++            pthread_mutex_lock(&hmu); HObj *ho = h_get(tmp[i].h);
++            if (ho) { type = ho->type; state = ho->type == HT_SEMAPHORE ? (int)ho->count : ho->type == HT_MUTEX ? (int)ho->owner : ho->state; }
++            pthread_mutex_unlock(&hmu);
++            rt_log("[sample] poll %llx (%s, state %d, set %u times; made by tid %u at %s): %u polls by tid %u at %s\n",
++                   (unsigned long long)tmp[i].h, type >= 0 && type <= 8 ? tn[type] : "?", state, sets, mtid, made, tmp[i].n, tmp[i].tid, at);
++        }
++    }
++    return NULL;
++}
++__attribute__((constructor)) static void diag_start(void) {
++    const char *e = getenv("RT_SAMPLE");
++    if (e && *e == '0') return;
++    pthread_t t; pthread_create(&t, NULL, diag_thread, NULL);
++}
++
+ // ---------------- events / mutexes / semaphores ----------------
+ static uint64_t make_event(int manual, int initial) {
+     HObj *o = h_alloc(HT_EVENT); o->manual = manual; o->state = initial; return h_new(o);
+ }
+-void I_kernel32_dll_CreateEventW(CPU *c) { RET(make_event((int)A1, (int)A2)); }
+-void I_kernel32_dll_CreateEventA(CPU *c) { RET(make_event((int)A1, (int)A2)); }
+-void I_kernel32_dll_CreateEventExW(CPU *c) { uint32_t f = (uint32_t)A2; RET(make_event(f & 1, (f >> 1) & 1)); }
++void I_kernel32_dll_CreateEventW(CPU *c) { uint64_t h = make_event((int)A1, (int)A2); diag_made(c, h, HT_EVENT); RET(h); }
++void I_kernel32_dll_CreateEventA(CPU *c) { I_kernel32_dll_CreateEventW(c); }
++void I_kernel32_dll_CreateEventExW(CPU *c) { uint32_t f = (uint32_t)A2; uint64_t h = make_event(f & 1, (f >> 1) & 1); diag_made(c, h, HT_EVENT); RET(h); }
+ void I_kernel32_dll_SetEvent(CPU *c) {
++    diag_set(A0);
+     pthread_mutex_lock(&hmu); HObj *o = h_get(A0); if (o) { o->state = 1; h_wake(o); } pthread_mutex_unlock(&hmu);
+     RET(o != NULL);
+ }
+@@ -230,10 +332,11 @@
+ static uint64_t make_sem(int64_t initial, int64_t max) {
+     HObj *o = h_alloc(HT_SEMAPHORE); o->count = initial; o->max = max; return h_new(o);
+ }
+-void I_kernel32_dll_CreateSemaphoreW(CPU *c) { RET(make_sem((int32_t)A1, (int32_t)A2)); }
+-void I_kernel32_dll_CreateSemaphoreA(CPU *c) { RET(make_sem((int32_t)A1, (int32_t)A2)); }
+-void I_kernel32_dll_CreateSemaphoreExW(CPU *c) { RET(make_sem((int32_t)A1, (int32_t)A2)); }
++void I_kernel32_dll_CreateSemaphoreW(CPU *c) { uint64_t h = make_sem((int32_t)A1, (int32_t)A2); diag_made(c, h, HT_SEMAPHORE); RET(h); }
++void I_kernel32_dll_CreateSemaphoreA(CPU *c) { I_kernel32_dll_CreateSemaphoreW(c); }
++void I_kernel32_dll_CreateSemaphoreExW(CPU *c) { I_kernel32_dll_CreateSemaphoreW(c); }
+ void I_kernel32_dll_ReleaseSemaphore(CPU *c) {
++    diag_set(A0);
+     pthread_mutex_lock(&hmu); HObj *o = h_get(A0);
+     if (o) { if (A2) wr32(A2, (uint32_t)o->count); o->count += (int32_t)A1; if (o->max && o->count > o->max) o->count = o->max; wake_n(o, (int32_t)A1); }
+     pthread_mutex_unlock(&hmu); RET(o != NULL);

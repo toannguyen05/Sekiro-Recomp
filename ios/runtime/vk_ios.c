@@ -1,19 +1,159 @@
 // iOS has no Vulkan loader. The runtime's vulkan.c bootstraps through dlsym("vkGetInstanceProcAddr") on whatever
 // RT_VULKAN_LIB names; boot_ios.m points that at this executable, and this function forwards to the KosmicKrisp ICD
 // (Frameworks/libvulkan_kosmickrisp.dylib), which only exports vk_icdGetInstanceProcAddr.
+// It also does the loader's own jobs that DXVK relies on (layer enumeration) and reports one feature KosmicKrisp
+// lacks but DXVK requires (see spoof_features).
+#define VK_NO_PROTOTYPES
+#include <vulkan/vulkan.h>
 #include <dlfcn.h>
 #include <limits.h>
+#include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <mach-o/dyld.h>
+#include <pthread.h>
+#include <time.h>
 void rt_log(const char *fmt, ...);
 
-typedef void (*PFN_void)(void);
-typedef PFN_void (*PFN_gipa)(void *instance, const char *name);
+typedef PFN_vkVoidFunction (*PFN_gipa)(VkInstance instance, const char *name);
 static PFN_gipa icd_gipa;
 
+// Layers are the Vulkan loader's business (an ICD returns NULL for these), and this is the loader here: there are
+// none. DXVK enumerates instance layers first thing; a NULL pointer there aborted its instance creation.
+static VkResult VKAPI_CALL no_instance_layers(uint32_t *count, VkLayerProperties *props) { (void)props; if (count) *count = 0; return VK_SUCCESS; }
+static VkResult VKAPI_CALL no_device_layers(VkPhysicalDevice pd, uint32_t *count, VkLayerProperties *props) { (void)pd; (void)props; if (count) *count = 0; return VK_SUCCESS; }
+
+// DXVK requires fillModeNonSolid (D3D11 wireframe), which KosmicKrisp does not report: Metal has no point fill
+// mode. KosmicKrisp ignores polygonMode, so a wireframe draw comes out filled: a visual difference where a game
+// draws wireframe, no failure. The feature is reported as supported and left out of the driver's device request.
+static PFN_vkGetPhysicalDeviceFeatures real_features;
+static PFN_vkGetPhysicalDeviceFeatures2 real_features2;
+static PFN_vkCreateDevice real_create_device;
+static void spoof_features(VkPhysicalDeviceFeatures *f) { f->fillModeNonSolid = VK_TRUE; }
+static void VKAPI_CALL features(VkPhysicalDevice pd, VkPhysicalDeviceFeatures *f) { real_features(pd, f); spoof_features(f); }
+static void VKAPI_CALL features2(VkPhysicalDevice pd, VkPhysicalDeviceFeatures2 *f) { real_features2(pd, f); spoof_features(&f->features); }
+
+// DXVK 2.7 also requires VK_KHR_pipeline_library, which KosmicKrisp lacks, but only creates pipeline libraries
+// when the driver has VK_EXT_graphics_pipeline_library (DxvkDevice::canUseGraphicsPipelineLibrary), which
+// KosmicKrisp lacks too: the extension is listed for DXVK and left out of the driver's device request.
+static PFN_vkEnumerateDeviceExtensionProperties real_device_extensions;
+static int added_pipeline_library;
+static VkResult VKAPI_CALL device_extensions(VkPhysicalDevice pd, const char *layer, uint32_t *count, VkExtensionProperties *props) {
+    if (layer) return real_device_extensions(pd, layer, count, props);
+    uint32_t n = 0;
+    VkResult r = real_device_extensions(pd, NULL, &n, NULL);
+    if (r < 0) return r;
+    VkExtensionProperties *all = calloc(n + 1, sizeof *all);
+    if (!all) return VK_ERROR_OUT_OF_HOST_MEMORY;
+    r = real_device_extensions(pd, NULL, &n, all);
+    if (r < 0) { free(all); return r; }
+    int have = 0;
+    for (uint32_t i = 0; i < n; i++) if (!strcmp(all[i].extensionName, VK_KHR_PIPELINE_LIBRARY_EXTENSION_NAME)) have = 1;
+    if (!have) {
+        snprintf(all[n].extensionName, sizeof all[n].extensionName, "%s", VK_KHR_PIPELINE_LIBRARY_EXTENSION_NAME);
+        all[n++].specVersion = 1;
+        added_pipeline_library = 1;
+    }
+    if (!props) { *count = n; free(all); return VK_SUCCESS; }
+    uint32_t k = *count < n ? *count : n;
+    memcpy(props, all, k * sizeof *all);
+    *count = k;
+    free(all);
+    return k < n ? VK_INCOMPLETE : VK_SUCCESS;
+}
+
+static VkResult VKAPI_CALL create_device(VkPhysicalDevice pd, const VkDeviceCreateInfo *ci, const VkAllocationCallbacks *alloc, VkDevice *dev) {
+    // the request may carry fillModeNonSolid in pEnabledFeatures or in a VkPhysicalDeviceFeatures2 in pNext:
+    // clear it for the driver's call and put the caller's structures back as they were
+    VkPhysicalDeviceFeatures *f = (VkPhysicalDeviceFeatures *)ci->pEnabledFeatures, *f2 = NULL;
+    for (VkBaseOutStructure *s = (VkBaseOutStructure *)ci->pNext; s; s = s->pNext)
+        if (s->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2) f2 = &((VkPhysicalDeviceFeatures2 *)s)->features;
+    VkBool32 had = f ? f->fillModeNonSolid : VK_FALSE, had2 = f2 ? f2->fillModeNonSolid : VK_FALSE;
+    if (f) f->fillModeNonSolid = VK_FALSE;
+    if (f2) f2->fillModeNonSolid = VK_FALSE;
+    // and the extension the driver does not have, on a copy of the create info
+    VkDeviceCreateInfo copy = *ci;
+    const char **names = calloc(ci->enabledExtensionCount + 1, sizeof *names);
+    if (names && added_pipeline_library) {
+        uint32_t k = 0;
+        for (uint32_t i = 0; i < ci->enabledExtensionCount; i++)
+            if (strcmp(ci->ppEnabledExtensionNames[i], VK_KHR_PIPELINE_LIBRARY_EXTENSION_NAME)) names[k++] = ci->ppEnabledExtensionNames[i];
+        copy.enabledExtensionCount = k;
+        copy.ppEnabledExtensionNames = names;
+    }
+    VkResult r = real_create_device(pd, &copy, alloc, dev);
+    free(names);
+    if (f) f->fillModeNonSolid = had;
+    if (f2) f2->fillModeNonSolid = had2;
+    return r;
+}
+
+// ---------------- DXVK's tiler path ----------------
+// Apple GPUs render in tiles. DXVK has a path for tilers (render pass load/store ops kept and decided at the end of
+// the pass, no submission in the middle of a pass) that it enables by driver: for Honeykrisp, the Mesa driver for
+// Apple GPUs on Linux, but not KosmicKrisp, which DXVK 2.7.1 doesn't know. Metal's HUD showed a GPU-bound frame
+// (33.7 ms GPU at 1600x900). KosmicKrisp's driver ID is reported to DXVK as Honeykrisp's, which also has render
+// passes recorded straight into primary command buffers (both drivers emulate secondary ones on the CPU). DXVK
+// 2.7.1 uses the driver ID for nothing else than these hints (DxvkDevice::getPerfHints).
+static PFN_vkGetPhysicalDeviceProperties2 real_props2;
+static void VKAPI_CALL props2(VkPhysicalDevice pd, VkPhysicalDeviceProperties2 *p) {
+    real_props2(pd, p);
+    for (VkBaseOutStructure *s = (VkBaseOutStructure *)p->pNext; s; s = s->pNext) {
+        VkDriverId *id = NULL;
+        if (s->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_PROPERTIES) id = &((VkPhysicalDeviceVulkan12Properties *)s)->driverID;
+        else if (s->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES) id = &((VkPhysicalDeviceDriverProperties *)s)->driverID;
+        if (!id) continue;
+        static int logged;
+        if (*id == VK_DRIVER_ID_MESA_KOSMICKRISP) {
+            *id = VK_DRIVER_ID_MESA_HONEYKRISP;
+            if (!logged++) rt_log("[vulkan] KosmicKrisp reported to DXVK as Honeykrisp (its Apple GPU tiler path)\n");
+        } else if (!logged++) rt_log("[vulkan] driver ID %d: left as is\n", (int)*id);
+    }
+}
+
+// ---------------- pipeline compile times ----------------
+// Without VK_EXT_graphics_pipeline_library DXVK compiles each new pipeline when a draw first needs it, on its
+// command stream thread: the frame waits (KosmicKrisp: SPIR-V -> NIR -> MSL, then Metal's compiler). Every compile
+// over 50 ms is logged, and totals every 500 pipelines, to tell those hitches apart from others.
+static PFN_vkCreateGraphicsPipelines real_create_gfx;
+static PFN_vkCreateComputePipelines real_create_compute;
+static struct { uint64_t n, ns, slow, max_ns; } pl_stats;
+static void pl_note(uint64_t t0, uint32_t count, const char *what) {
+    uint64_t dt = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0;
+    uint64_t n = __atomic_add_fetch(&pl_stats.n, count, __ATOMIC_RELAXED);
+    uint64_t tot = __atomic_add_fetch(&pl_stats.ns, dt, __ATOMIC_RELAXED);
+    uint64_t mx = __atomic_load_n(&pl_stats.max_ns, __ATOMIC_RELAXED);
+    while (dt > mx && !__atomic_compare_exchange_n(&pl_stats.max_ns, &mx, dt, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {}
+    if (dt > 50000000ull) {
+        uint64_t k = __atomic_add_fetch(&pl_stats.slow, 1, __ATOMIC_RELAXED);
+        if (k <= 40 || k % 100 == 0) rt_log("[vulkan] %s pipeline compile: %llu ms (slow compile #%llu)\n", what, (unsigned long long)(dt / 1000000), (unsigned long long)k);
+    }
+    if (n / 500 != (n - count) / 500)
+        rt_log("[vulkan] pipelines: %llu compiled, %.1f ms on average, slowest %llu ms, %llu over 50 ms\n", (unsigned long long)n,
+               (double)tot / 1e6 / (double)n, (unsigned long long)(__atomic_load_n(&pl_stats.max_ns, __ATOMIC_RELAXED) / 1000000),
+               (unsigned long long)__atomic_load_n(&pl_stats.slow, __ATOMIC_RELAXED));
+}
+static VkResult VKAPI_CALL create_gfx(VkDevice d, VkPipelineCache pc, uint32_t n, const VkGraphicsPipelineCreateInfo *ci,
+                                      const VkAllocationCallbacks *a, VkPipeline *out) {
+    uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    VkResult r = real_create_gfx(d, pc, n, ci, a, out);
+    pl_note(t0, n, "graphics");
+    return r;
+}
+static VkResult VKAPI_CALL create_compute(VkDevice d, VkPipelineCache pc, uint32_t n, const VkComputePipelineCreateInfo *ci,
+                                          const VkAllocationCallbacks *a, VkPipeline *out) {
+    uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    VkResult r = real_create_compute(d, pc, n, ci, a, out);
+    pl_note(t0, n, "compute");
+    return r;
+}
+
 __attribute__((visibility("default"), used))
-PFN_void vkGetInstanceProcAddr(void *instance, const char *name) {
+PFN_vkVoidFunction vkGetInstanceProcAddr(VkInstance instance, const char *name) {
+    if (!name) return NULL;
+    if (!strcmp(name, "vkEnumerateInstanceLayerProperties")) return (PFN_vkVoidFunction)no_instance_layers;
+    if (!strcmp(name, "vkEnumerateDeviceLayerProperties")) return (PFN_vkVoidFunction)no_device_layers;
     if (!icd_gipa) {
         char exe[PATH_MAX], path[PATH_MAX]; uint32_t n = sizeof exe;
         if (_NSGetExecutablePath(exe, &n)) return NULL;
@@ -25,5 +165,20 @@ PFN_void vkGetInstanceProcAddr(void *instance, const char *name) {
         if (!icd_gipa) { rt_log("[vulkan] %s has no vk_icdGetInstanceProcAddr\n", path); return NULL; }
         rt_log("[vulkan] KosmicKrisp ICD %s\n", path);
     }
-    return icd_gipa(instance, name);
+    PFN_vkVoidFunction f = icd_gipa(instance, name);
+    if (!f) return NULL;
+    if (!strcmp(name, "vkGetPhysicalDeviceFeatures")) { real_features = (PFN_vkGetPhysicalDeviceFeatures)f; return (PFN_vkVoidFunction)features; }
+    if (!strcmp(name, "vkGetPhysicalDeviceFeatures2") || !strcmp(name, "vkGetPhysicalDeviceFeatures2KHR")) {
+        real_features2 = (PFN_vkGetPhysicalDeviceFeatures2)f; return (PFN_vkVoidFunction)features2;
+    }
+    if (!strcmp(name, "vkCreateDevice")) { real_create_device = (PFN_vkCreateDevice)f; return (PFN_vkVoidFunction)create_device; }
+    if (!strcmp(name, "vkEnumerateDeviceExtensionProperties")) {
+        real_device_extensions = (PFN_vkEnumerateDeviceExtensionProperties)f; return (PFN_vkVoidFunction)device_extensions;
+    }
+    if (!strcmp(name, "vkGetPhysicalDeviceProperties2") || !strcmp(name, "vkGetPhysicalDeviceProperties2KHR")) {
+        real_props2 = (PFN_vkGetPhysicalDeviceProperties2)f; return (PFN_vkVoidFunction)props2;
+    }
+    if (!strcmp(name, "vkCreateGraphicsPipelines")) { real_create_gfx = (PFN_vkCreateGraphicsPipelines)f; return (PFN_vkVoidFunction)create_gfx; }
+    if (!strcmp(name, "vkCreateComputePipelines")) { real_create_compute = (PFN_vkCreateComputePipelines)f; return (PFN_vkVoidFunction)create_compute; }
+    return f;
 }

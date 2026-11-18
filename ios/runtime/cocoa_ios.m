@@ -200,6 +200,11 @@ void cocoa_window_show(void *p, int show, int activate) {
         if (show) {
             [g_root.view bringSubviewToFront:v]; overlay_front();
             atomic_store(&g_key_hwnd, v.hwnd);
+            // as Windows does when a window of an inactive app is activated: WM_ACTIVATEAPP first. The app-wide one
+            // from UIApplicationDidBecomeActive came before the game created its window, and a game that pauses
+            // while inactive (Sekiro) would otherwise never start.
+            if (UIApplication.sharedApplication.applicationState == UIApplicationStateActive)
+                win_from_cocoa(v.hwnd, WM_ACTIVATEAPP, 1, 0);
             win_from_cocoa(v.hwnd, WM_ACTIVATE, 1, 0);
             win_from_cocoa(v.hwnd, WM_SETFOCUS, 0, 0);
         }
