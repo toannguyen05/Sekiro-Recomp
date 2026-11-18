@@ -1,0 +1,3 @@
+# Guest functions in sekiro.exe (the unpacked image) replaced by native code (src/sekiro_native.c).
+# Each name is a void N_x(CPU *c) taking Win64 arguments from c and returning in rax.
+140046c40 N_bn_mul_mont   # OpenSSL bn_mul_mont (x86_64-mont.pl), its Win64 entry

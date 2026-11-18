@@ -1,0 +1,3 @@
+# Instruction patches for sekiro.exe (the Steamless-unpacked image), applied by the translator.
+# Each line: guest address, then C that replaces that instruction (C.<reg> names, as the translator emits).
+# None yet.

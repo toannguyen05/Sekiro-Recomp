@@ -1,0 +1,18 @@
+--- a/runtime/handles.c	2026-11-18 14:13:48.320724000 +0700
++++ b/runtime/handles.c	2026-11-18 14:14:26.996046800 +0700
+@@ -421,6 +421,15 @@
+ void I_kernel32_dll_GetProcessAffinityMask(CPU *c) { if (A1) wr64(A1, rt_cpu_mask()); if (A2) wr64(A2, rt_cpu_mask()); RET(1); }
+ void I_kernel32_dll_ExitThread(CPU *c) {
+     rt_log("[win32] ExitThread(%u)\n", (unsigned)A0);
++    // Signal this thread's handles first, as thread_main does when the start routine returns: otherwise a wait on
++    // a thread that ends with ExitThread (every CRT _beginthreadex thread, through _endthreadex) never returns.
++    uint32_t tid = rt_thread_id();
++    h_lock();
++    for (uint64_t i = 1; i < NH; i++) {
++        HObj *o = htab[i];
++        if (o && o->type == HT_THREAD && o->tid == tid && !o->state) { o->state = 1; o->exit_code = (uint32_t)A0; h_wake(o); }
++    }
++    h_unlock();
+     pthread_exit(NULL);
+ }
+ 

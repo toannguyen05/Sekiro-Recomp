@@ -1,0 +1,13 @@
+# Whitelist: ignore everything, then allow only this project's own code.
+# Never commit gen*/ (code generated from the game), the game's or the unpacked exe, build output or game data.
+/*
+!/.gitignore
+!/.gitmodules
+!/README.md
+!/framework
+!/src/
+!/tools/
+!/ios/
+/ios/build/
+.DS_Store
+__pycache__/
