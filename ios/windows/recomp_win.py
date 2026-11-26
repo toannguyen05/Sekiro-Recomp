@@ -84,6 +84,7 @@ def _gen_with_loop_labels(self):
     # (fix 5) no ABI trim in OpenSSL's assembly
     r, trim = _asm_range(self.pe), R.ABI_TRIM
     if trim and r and r[0] <= self.addr < r[1]: R.ABI_TRIM = False
+    _CUR[0] = self   # (optimization 9) for cache_registers, which _gen calls last
     try: text = _gen(self)
     finally: R.ABI_TRIM = trim
     text = _instrument_setjmp(self, text)
@@ -257,6 +258,205 @@ def _gcc_table(self, seen, i):
             return None
     return None
 R.FuncGen.jump_table = _jump_table_with_gcc
+
+# Translator optimization 8: frame-pointer accesses are stack accesses. gen() gives rsp-relative accesses the plain
+# accessors (this thread's stack needs no x86 ordering), but MSVC addresses the locals of functions with an rbp
+# frame (C++ exception state, alloca) through rbp: in sekiro.exe 14% of the ordered loads and 29% of the ordered
+# stores, each an acquire load or release store behind an alignment check (LDAPR/STLR, which also keep clang from
+# combining or forwarding them). A forward dataflow over the function's instructions finds where rbp holds rsp + k
+# on every path: set by mov rbp,rsp or lea rbp,[rsp+k], kept across calls (callee-saved in the Win64 ABI, as the
+# register cache's ABI trim already assumes; not where the trim is off), ended by anything else that writes rbp
+# (pop rbp, leave, mov rbp,rcx...). There, accesses based on rbp use the stack accessors, as rsp-relative ones do.
+# RT_FRAME_ORDERED=1 in the translator's environment keeps them ordered.
+_FRAME_ORDERED = os.environ.get("RT_FRAME_ORDERED") == "1"
+_STK_RBP = _re.compile(r"\b(rd|wr)(8|16|32|64|f|d|x)\(\(uint64_t\)\(C\.rbp\b")
+_RBP_REGS = {_X86.X86_REG_RBP, _X86.X86_REG_EBP, _X86.X86_REG_BP, _X86.X86_REG_BPL}
+_JUMPS_REL = ("loop", "loope", "loopne", "jrcxz", "jecxz")
+def _sets_frame(i):
+    ops = i.operands
+    if len(ops) != 2 or ops[0].type != _X86.X86_OP_REG or ops[0].reg != _X86.X86_REG_RBP: return False
+    if i.mnemonic == "mov": return ops[1].type == _X86.X86_OP_REG and ops[1].reg == _X86.X86_REG_RSP
+    if i.mnemonic == "lea" and ops[1].type == _X86.X86_OP_MEM:
+        m = ops[1].mem
+        return m.base == _X86.X86_REG_RSP and not m.index and not m.segment
+    return False
+def _writes_rbp(i):
+    try:
+        if any(r in _RBP_REGS for r in i.regs_access()[1]): return True
+    except Exception:
+        return True   # no register information: assume it does
+    return any(op.type == _X86.X86_OP_REG and op.reg in _RBP_REGS and (op.access & _cs.CS_AC_WRITE) for op in i.operands)
+def _rbp_frame(self):
+    """Addresses of the instructions before which rbp is rsp + k on every path from the function's entry."""
+    idx = {x.address: k for k, x in enumerate(self.ins)}
+    if self.addr not in idx: return {}
+    state = [None] * len(self.ins)   # None: not reached; 1: frame; 0: anything else
+    state[idx[self.addr]] = 0
+    work = [idx[self.addr]]
+    while work:
+        k = work.pop()
+        i = self.ins[k]
+        if _sets_frame(i): out = 1
+        elif _writes_rbp(i) or (i.mnemonic == "call" and not R.ABI_TRIM): out = 0
+        else: out = state[k]
+        succ = []
+        if (i.group(_cs.CS_GRP_JUMP) or i.mnemonic in _JUMPS_REL) and i.operands and i.operands[0].type == _X86.X86_OP_IMM:
+            t = i.operands[0].imm
+            if t in idx: succ.append(idx[t])
+        succ.extend(idx[t] for t in self.tables.get(i.address, ()) if t in idx)
+        if not self.ends_block(i) and i.address + i.size in idx: succ.append(idx[i.address + i.size])
+        for s in succ:
+            new = out if state[s] is None else min(state[s], out)
+            if new != state[s]:
+                state[s] = new
+                work.append(s)
+    return {self.ins[k].address for k, s in enumerate(state) if s == 1}
+_insn = R.FuncGen.insn
+_MARK = "/*@I%x*/"   # starts the C of each instruction, for optimization 9 (removed again in cache_registers)
+def _insn_opt(self, i):
+    frame = getattr(self, "_frame", None)
+    if frame is None: frame = self._frame = set() if _FRAME_ORDERED else _rbp_frame(self)
+    depth = getattr(self, "_depth", 0)
+    if depth == 0 and _FLOW: self.out.append(_MARK % i.address)
+    n0 = len(self.out)
+    self._depth = depth + 1
+    try: r = _insn(self, i)
+    finally: self._depth = depth
+    if i.address in frame:
+        for k in range(n0, len(self.out)): self.out[k] = _STK_RBP.sub(r"\1s\2((uint64_t)(C.rbp", self.out[k])
+    return r
+R.FuncGen.insn = _insn_opt
+
+# Translator optimization 9: store only the registers that changed before a call. The register cache stores every
+# register the function writes anywhere into the CPU struct before each call and return, so that the callee sees the
+# guest state (recomp64.cache_registers). But the struct already holds a register's value at the function's entry
+# and after every call (volatile registers are reloaded from it, callee-saved ones are kept by the callee: the ABI
+# trim's assumption), so only the registers written since then need storing: a forward dataflow over the function's
+# instructions gives, for each call and return, the registers written on some path since the last call (from the
+# instruction's own C, which names every register it writes: C.<reg> = ..., PUSH/POP for rsp). A typical call stored
+# 10-16 registers (and so kept them live in host registers across the function); most now store 1-4. Functions with
+# --patches or --probes keep the full stores (their C is not one block per instruction). RT_FLOW_FLUSH=0 in the
+# translator's environment turns it off.
+_FLOW = os.environ.get("RT_FLOW_FLUSH", "1") != "0"
+_CUR = [None]   # the FuncGen being generated (gen -> cache_registers; one function at a time per process)
+_MARK_LINE = _re.compile(r"^/\*@I([0-9a-f]+)\*/\n?", _re.M)
+_EV_W_GPR = _re.compile(r"\bC\.(%s)(?:%s|\s*(?:\+\+|--))" % ("|".join(R.GPRS), R._ASSIGN))
+_EV_W_XMM = _re.compile(r"\bC\.xmm\[(\d+)\](?:\.\w+(?:\[[^\]]*\])?)?%s" % R._ASSIGN)
+_EV_ADDR = _re.compile(r"&\s*C\.(?:(%s)\b|xmm\[(\d+)\])" % "|".join(R.GPRS))
+_EV_RSP = _re.compile(r"\b(?:PUSH\(c, |POP\(c\))")
+_EV_RET = _re.compile(r"\breturn;")
+_EV_GOTO = _re.compile(r"\bgoto L_([0-9a-f]+);")
+_ANNOTATED = ("F_", "I_", "call_ind")   # barriers whose stores are limited (others: cpuid, errors... store all)
+_ALL_REGS = frozenset(R.GPRS) | frozenset("x%d" % k for k in range(16))
+def _events(t):
+    ev = [(m.start(), 0, "w", m.group(1)) for m in _EV_W_GPR.finditer(t)]
+    ev += [(m.start(), 0, "w", "x" + m.group(1)) for m in _EV_W_XMM.finditer(t)]
+    ev += [(m.start(), 0, "w", m.group(1) or "x" + m.group(2)) for m in _EV_ADDR.finditer(t)]
+    ev += [(m.start(), 0, "w", "rsp") for m in _EV_RSP.finditer(t)]
+    ev += [(m.start(), 1, "b", m) for m in R._BARRIER.finditer(t)]
+    ev += [(m.start(), 1, "r", m) for m in _EV_RET.finditer(t)]
+    ev.sort(key=lambda e: (e[0], e[1]))
+    return ev
+def _flow_annotate(g, text):
+    """text with /*D:regs*/ before each call barrier and return: the registers that may differ from the CPU struct
+    there. None when the function can't be analysed (the caller then stores everything, as before)."""
+    parts = _MARK_LINE.split(text)   # head, addr, chunk, addr, chunk...
+    head, chunks = parts[0], [(int(parts[k], 16), parts[k + 1]) for k in range(1, len(parts), 2)]
+    if not chunks or R.PATCHES.keys() & g.addrs or R.PROBES.keys() & g.addrs: return None
+    order = [a for a, _ in chunks]
+    if len(set(order)) != len(order) or set(order) != g.addrs: return None
+    pos = {a: k for k, a in enumerate(order)}
+    byaddr = {i.address: i for i in g.ins}
+    info = []
+    for k, (a, t) in enumerate(chunks):
+        i = byaddr[a]
+        ev = _events(t)
+        bars = [e for e in ev if e[2] == "b"]
+        reset = None   # a call: after its one barrier the struct and the locals agree again
+        if i.mnemonic == "call" and len(bars) == 1 and bars[0][3].group(1).startswith(_ANNOTATED): reset = bars[0][0]
+        pre = {e[3] for e in ev if e[2] == "w" and (reset is None or e[0] < reset)}
+        post = {e[3] for e in ev if e[2] == "w" and reset is not None and e[0] > reset}
+        succ = {pos[int(x, 16)] for x in _EV_GOTO.findall(t) if int(x, 16) in pos}
+        if not g.ends_block(i) and k + 1 < len(chunks): succ.add(k + 1)
+        info.append((ev, reset, frozenset(pre), frozenset(post), succ))
+    state = [None] * len(chunks)
+    entry = pos.get(g.addr)
+    if entry is None: return None
+    state[entry] = frozenset()
+    work = [entry]
+    while work:
+        k = work.pop()
+        ev, reset, pre, post, succ = info[k]
+        out = post if reset is not None else state[k] | pre
+        for s in succ:
+            new = out if state[s] is None else state[s] | out
+            if new != state[s]:
+                state[s] = new
+                work.append(s)
+    res = [head]
+    for k, (a, t) in enumerate(chunks):
+        ev, reset, pre, post, succ = info[k]
+        cur = set(_ALL_REGS if state[k] is None else state[k])
+        ins, after_bar = [], None
+        for p, _, kind, v in ev:
+            if kind == "w": cur.add(v)
+            elif kind == "b":
+                if v.group(1).startswith(_ANNOTATED): ins.append((p, set(cur)))
+                if p == reset: cur = set()
+                after_bar = v.end()
+            else:
+                # right after a barrier (a tail call, an error exit), the struct is already up to date
+                ins.append((p, set() if after_bar is not None and not t[after_bar:p].strip() else set(cur)))
+        o, last = [], 0
+        for p, s in ins:
+            o.append(t[last:p]); o.append("/*D:%s*/" % ",".join(sorted(s))); last = p
+        o.append(t[last:])
+        res.append("".join(o))
+    return "".join(res)
+_ANN_BARRIER = _re.compile(r"(?:/\*D:([\w,]*)\*/)?(" + R._BARRIER.pattern + ")")
+_ANN_RETURN = _re.compile(r"(?:/\*D:([\w,]*)\*/)?\breturn;")
+_cache_registers = R.cache_registers
+def _cache_registers_flow(text):
+    g, _CUR[0] = _CUR[0], None
+    ann = _flow_annotate(g, text) if g is not None and _FLOW and "/*@I" in text else None
+    if ann is None: return _cache_registers(_MARK_LINE.sub("", text))
+    # recomp64.cache_registers, with the stores before an annotated barrier or return limited to its registers
+    text = _re.sub(r"\bPUSH\(c, ", "PUSHL(", ann)
+    text = _re.sub(r"\bPOP\(c\)", "POPL()", text)
+    text = R._GPR_RE.sub(r"R_\1", text)
+    text = R._XMM_RE.sub(r"X_\1", text)
+    GPRS = R.GPRS
+    used_g = set(_re.findall(r"\bR_(\w+)\b", text)) & set(GPRS)
+    used_x = set(int(x) for x in _re.findall(r"\bX_(\d+)\b", text))
+    dirty_g = set(R._GPR_W.findall(text)) & set(GPRS)
+    dirty_x = set(int(x) for x in R._XMM_W.findall(text))
+    if _re.search(r"\b(PUSHL\(|POPL\(\))", text):
+        used_g.add("rsp"); dirty_g.add("rsp")
+    if not used_g and not used_x:
+        return _re.sub(r"/\*D:[\w,]*\*/", "", text)
+    order_g = [r for r in GPRS if r in used_g]
+    def store(a):
+        s = set(a.split(",")) if a else set()
+        return "".join("C.%s = R_%s; " % (r, r) for r in GPRS if r in dirty_g and r in s) \
+             + "".join("C.xmm[%d] = X_%d; " % (x, x) for x in sorted(dirty_x) if "x%d" % x in s)
+    flush = store(",".join(_ALL_REGS))
+    reload = "".join("R_%s = C.%s; " % (r, r) for r in order_g) + "".join("X_%d = C.xmm[%d]; " % (x, x) for x in sorted(used_x))
+    reload_v = "".join("R_%s = C.%s; " % (r, r) for r in order_g if r in R._VOLATILE_G) \
+             + "".join("X_%d = C.xmm[%d]; " % (x, x) for x in sorted(used_x) if x in R._VOLATILE_X)
+    text = _ANN_BARRIER.sub(lambda m: "{ %s%s %s}" % (flush if m.group(1) is None else store(m.group(1)), m.group(2),
+                                                      reload if m.group(3) in R._FULL_RELOAD or not R.ABI_TRIM else reload_v), text)
+    text = _ANN_RETURN.sub(lambda m: "{ %sreturn; }" % (flush if m.group(1) is None else store(m.group(1))), text)
+    decl = ""
+    if order_g: decl += "    uint64_t %s;\n" % ", ".join("R_%s = C.%s" % (r, r) for r in order_g)
+    if used_x: decl += "    XMM %s;\n" % ", ".join("X_%d = C.xmm[%d]" % (x, x) for x in sorted(used_x))
+    i = text.index("c->fn = ")
+    j = text.index("\n", i) + 1
+    text = text[:j] + decl + text[j:]
+    if text.rstrip().endswith("}"):
+        k = text.rstrip().rfind("}")
+        text = text[:k] + "    " + flush + "\n" + text[k:]
+    return text
+R.cache_registers = _cache_registers_flow
 
 
 def _arg(argv, flag):

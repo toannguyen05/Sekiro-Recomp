@@ -13,6 +13,7 @@
 #include <stdatomic.h>
 #include <pthread.h>
 #include "cocoa.h"
+#include "game.h"
 void rt_log(const char *fmt, ...);
 
 enum {
@@ -253,10 +254,18 @@ void cocoa_pump(int wait_ms) {
 // ---------------- cursor ----------------
 void cocoa_cursor_pos(int *x, int *y) { *x = atomic_load(&g_cx); *y = atomic_load(&g_cy); }
 void cocoa_set_cursor_pos(int x, int y) { atomic_store(&g_cx, x); atomic_store(&g_cy, y); }
+// The DOOM port's gameplay touch controls (stick, FIRE, JUMP, ...) show while the game captures the mouse only with
+// <env_prefix>_TOUCH_CONTROLS=1 (in the environment file): Sekiro is played with a controller, touches still look around.
+static int touch_controls(void) {
+    static int on = -1;
+    if (on < 0) { const char *e = rt_game_env("TOUCH_CONTROLS"); on = e && atoi(e) != 0; }
+    return on;
+}
 void cocoa_cursor_visible(int v) {
     atomic_store(&g_pointer_locked, !v);
     rt_log("[cocoa] mouse capture %s\n", v ? "off" : "on");
-    dispatch_async(dispatch_get_main_queue(), ^{ [g_root setNeedsUpdateOfPrefersPointerLocked]; g_controls.hidden = v; });
+    int show = !v && touch_controls();
+    dispatch_async(dispatch_get_main_queue(), ^{ [g_root setNeedsUpdateOfPrefersPointerLocked]; g_controls.hidden = !show; });
 }
 void cocoa_mouse_delta(int *dx, int *dy) { *dx = atomic_exchange(&g_dx, 0); *dy = atomic_exchange(&g_dy, 0); }
 
@@ -673,7 +682,12 @@ static RTRateHint *g_hint; static CADisplayLink *g_link;
 static void request_high_refresh(void) {
     g_hint = [RTRateHint new];
     g_link = [CADisplayLink displayLinkWithTarget:g_hint selector:@selector(tick:)];
-    g_link.preferredFrameRateRange = CAFrameRateRangeMake(60, 120, 120);
+    // <env_prefix>_MAX_HZ=60: the display at 60 Hz for a 60 fps game, so the panel and the compositor use less of
+    // the power budget the CPU and GPU share
+    const char *e = rt_game_env("MAX_HZ");
+    float hz = e && atoi(e) >= 30 ? (float)atoi(e) : 120;
+    g_link.preferredFrameRateRange = CAFrameRateRangeMake(hz < 60 ? hz : 60, hz, hz);
+    rt_log("[cocoa] display refresh requested: up to %.0f Hz\n", hz);
     [g_link addToRunLoop:NSRunLoop.mainRunLoop forMode:NSRunLoopCommonModes];
 }
 

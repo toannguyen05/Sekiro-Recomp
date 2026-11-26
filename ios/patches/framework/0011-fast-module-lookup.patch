@@ -1,0 +1,59 @@
+Translated modules (DXVK's dxgi/d3d11, fmod, oodle, bink): direct lookup tables for rt_find_func, like the exe's
+rt_fast_tab, and a per-thread cache of the binary searches (unaligned targets: inner entries, adjustor thunks).
+The sampling profiler (SEKIRO_SAMPLE) showed rt_find_func at 19-24 % of the busy time of the game's 7 render
+workers, 8 % of dxvk-cs and GXRenderThread, 3 % of the main thread: every COM call into DXVK and every virtual
+call inside it searched the module's function table (14,500 entries for d3d11).
+
+--- a/runtime/rt.c
++++ b/runtime/rt.c
+@@ -63,7 +63,32 @@
+ #define MAXMOD 8
+ static const GModule *modules[MAXMOD];
+ static int nmodules, module_loaded[MAXMOD];
+-void rt_register_module(const GModule *m) { if (nmodules < MAXMOD) modules[nmodules++] = m; }
++// The same direct lookup as rt_fast_tab below for each translated module (DXVK's d3d11/dxgi, fmod, ...): every
++// COM call into DXVK and every virtual call inside it is an indirect call into a module. Built at registration
++// (startup constructors), read-only afterwards; ~8 bytes per 16 bytes of module image.
++static gfn *module_fast[MAXMOD];
++void rt_register_module(const GModule *m) {
++    if (nmodules >= MAXMOD) return;
++    uint64_t n = (m->size + 15) / 16;
++    gfn *t = calloc(n, sizeof(gfn));
++    if (t)
++        for (int i = 0; i < m->nfuncs; i++) {
++            uint64_t off = m->funcs[i].addr - m->base;
++            if (m->funcs[i].addr >= m->base && !(off & 15) && off / 16 < n) t[off / 16] = m->funcs[i].fn;
++        }
++    module_fast[nmodules] = t;
++    modules[nmodules++] = m;
++}
++// What the binary searches found, per thread (direct-mapped): targets that aren't 16-byte aligned (inner
++// entries, adjustor thunks) or are missing from the direct tables. Only found functions are cached.
++static __thread struct { uint64_t a; gfn f; } find_cache[1024];
++static gfn find_in_cached(const GFunc *f, int n, uint64_t a) {
++    unsigned h = (unsigned)((a >> 2) ^ (a >> 12)) & 1023;
++    if (find_cache[h].a == a && find_cache[h].f) return find_cache[h].f;
++    gfn r = find_in(f, n, a);
++    if (r) { find_cache[h].a = a; find_cache[h].f = r; }
++    return r;
++}
+ // Direct lookup for 16-byte-aligned function addresses (nearly all of them): one load instead of a
+ // binary search over ~144k entries on every indirect call. Read-only after startup.
+ gfn *rt_fast_tab; uint64_t rt_fast_lo, rt_fast_n;   // covers .text only (~16 MB)
+@@ -81,10 +106,14 @@
+     if (a >= gimage_base && a < gimage_base + gimage_size) {
+         uint64_t off = a - rt_fast_lo;
+         if (rt_fast_tab && !(off & 15) && off / 16 < rt_fast_n) { gfn f = rt_fast_tab[off / 16]; if (f) return f; }
+-        return find_in(gfuncs, ngfuncs, a);
++        return find_in_cached(gfuncs, ngfuncs, a);
+     }
+     for (int i = 0; i < nmodules; i++)
+-        if (module_loaded[i] && a >= modules[i]->base && a < modules[i]->base + modules[i]->size) return find_in(modules[i]->funcs, modules[i]->nfuncs, a);
++        if (module_loaded[i] && a >= modules[i]->base && a < modules[i]->base + modules[i]->size) {
++            uint64_t off = a - modules[i]->base;
++            if (module_fast[i] && !(off & 15)) { gfn f = module_fast[i][off / 16]; if (f) return f; }
++            return find_in_cached(modules[i]->funcs, modules[i]->nfuncs, a);
++        }
+     return NULL;
+ }
+ 

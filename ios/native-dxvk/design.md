@@ -1,5 +1,13 @@
 # Native DXVK for Sekiro-Recomp on iOS: feasibility study and design
 
+**Status (2026-11-19): done and the default build.** M1–M4 below: `build-dxvk-native.sh` builds DXVK native, the
+bridge (`bridge/`) and the generated thunks into one static library that `ios/windows/build-ipa.sh` links (the
+translated DLLs only with `DXVK_NATIVE=0`); `vk_ios.c` took over vulkan.c's fixes (`RT_DXVK_NATIVE`). The first
+device run went to gameplay. Sekiro calls 111 methods, all generated thunks (none of §4.5's hand-written cases).
+Measured at 60 fps against the translated DXVK: dxvk-cs 26 → 22 % of a core, GXWorkers 130 → 117 % summed,
+dxvk-queue 4 → 0 %, fewer hitches; the main thread (game code) is unchanged, so the gain was ~0.2 core, at the low
+end of §6's estimate. The prototypes in `proto/` are the study's; the build uses `bridge/` and `wsi/`.
+
 Scope: replace the translated DXVK 2.7.1 Windows DLLs (`dxgi.dll`, `d3d11.dll`, x86 → arm64 by the translator) with
 DXVK built from source as native arm64 iOS code, called by the translated game through generated Win64 COM thunks.
 No repository was changed. Everything below was checked against the sources; experiments ran in this scratchpad

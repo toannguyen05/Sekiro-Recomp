@@ -58,7 +58,7 @@ report = collections.Counter(); manual = []
 def gen_thunk(decl, s):
     name = s["name"]; params = s["params"]
     fn = "t_%s_%s" % (decl, name)
-    L = ["static void %s(CPU *c) {" % fn, "  auto *self = cb::self<%s>(c);" % decl]
+    L = ["static void %s(CPU *c) {" % fn, "  CB_FIRST(\"%s::%s\");" % (decl, name), "  auto *self = cb::self<%s>(c);" % decl]
     if (decl, name) in UNSUPPORTED:
         manual.append("%s::%s" % (decl, name)); report["unsupported"] += 1
         return fn, ["static void %s(CPU *c) { cb::unsupported(c, \"%s::%s\"); }" % (fn, decl, name)]

@@ -5,4 +5,6 @@
 # a whole core at 60 fps in menus, and on the iPad CPU and GPU share one power budget. Before each QPC call xmm0
 # holds the seconds left (clamped to 0..target): sleep while more than 0.5 ms remain (1 ms steps above 2 ms, then
 # 0.2 ms), and spin the rest, so frames end at most ~0.2 ms later than before.
-1411ab887 { float rem_ = C.xmm[0].f[0]; if (rem_ > 0.0005f) { extern int usleep(unsigned int); usleep(rem_ > 0.002f ? 1000u : 200u); } }
+# When the frame's time is (nearly) up, the next frame begins: sekiro_frame_boundary (ios/runtime/boot_ios.m) opens
+# the frame's work interval when SEKIRO_WORKGROUP=1.
+1411ab887 { float rem_ = C.xmm[0].f[0]; if (rem_ > 0.0005f) { extern int usleep(unsigned int); usleep(rem_ > 0.002f ? 1000u : 200u); } else { extern void sekiro_frame_boundary(void); sekiro_frame_boundary(); } }
