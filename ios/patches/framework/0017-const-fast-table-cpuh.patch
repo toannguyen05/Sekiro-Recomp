@@ -1,0 +1,34 @@
+Constant bounds and a static array for the indirect call table (call_ind) in the translated code: CONST_FASTTAB=1 in
+build-ipa.sh compiles the game's code with a patched copy of cpu.h (-DRT_FAST_LO/-DRT_FAST_N from gen/tables.c).
+--- a/runtime/cpu.h
++++ b/runtime/cpu.h
+@@ -185,7 +185,21 @@
+ // .text) is one table load inline at the call site; everything else goes to call_ind_slow in rt.c
+ extern void (**rt_fast_tab)(CPU *); extern uint64_t rt_fast_lo, rt_fast_n;
+ void call_ind_slow(CPU *c, uint64_t target);
++#ifdef RT_FAST_N
++// (ios patch 0017) The exe's .text bounds are constants of the build (build-ipa.sh, CONST_FASTTAB=1, from gen/tables.c)
++// and the table a static array (rt.c checks both at startup): an indirect call no longer loads rt_fast_lo, rt_fast_n
++// and the table pointer (three loads, the last one the table load waits for) before the table load itself.
++extern void (*rt_fast_arr[])(CPU *);
+ static inline __attribute__((always_inline)) void call_ind(CPU *c, uint64_t t) {
++    uint64_t off = t - RT_FAST_LO;
++    if (__builtin_expect(!(off & 15) && (off >> 4) < RT_FAST_N, 1)) {
++        void (*f)(CPU *) = rt_fast_arr[off >> 4];
++        if (__builtin_expect(f != 0, 1)) { f(c); return; }
++    }
++    call_ind_slow(c, t);
++}
++#else
++static inline __attribute__((always_inline)) void call_ind(CPU *c, uint64_t t) {
+     uint64_t off = t - rt_fast_lo;
+     if (__builtin_expect(!(off & 15) && (off >> 4) < rt_fast_n, 1)) {
+         void (*f)(CPU *) = rt_fast_tab[off >> 4];
+@@ -193,6 +207,7 @@
+     }
+     call_ind_slow(c, t);
+ }
++#endif
+ void bad_insn(CPU *c, uint64_t addr, const char *what);
+ void bad_jump(CPU *c, uint64_t target, uint64_t from);
+ void missing_func(CPU *c, uint64_t target, uint64_t from);

@@ -153,7 +153,7 @@ lib() {
   done
   echo "  lib$name: ${#todo[@]} of ${#srcs[@]} files to compile"
   if [ ${#todo[@]} -gt 0 ]; then
-    printf '%s\n' "${todo[@]}" | xargs -P "$JOBS" -I{} "${CC[@]}" -O2 -g0 -w -DRT_RELAX_FP -Iframework/runtime "$@" \
+    printf '%s\n' "${todo[@]}" | xargs -P "$JOBS" -I{} "${CC[@]}" -O2 -g0 -w -DRT_RELAX_FP "$@" -Iframework/runtime \
       -c {}.c -o "$OUT/{}.o"
   fi
   local objs=("${srcs[@]/#/$OUT/}"); objs=("${objs[@]/%.c/.o}")
@@ -175,6 +175,27 @@ case "$PGO" in
        GAME_CFLAGS="$GAME_CFLAGS -fprofile-use=$R/$OUT/pgo/sekiro.profdata -Wno-profile-instr-unprofiled -Wno-profile-instr-out-of-date -Wno-profile-instr-missing" ;;
   *) die "PGO=$PGO: gen or use" ;;
 esac
+# CONST_FASTTAB=1 (ios patch 0017): the indirect call table of the translated code (call_ind) with the exe's .text bounds
+# as constants and the table as a static array: three loads less per indirect call (rt_fast_lo, rt_fast_n and the
+# table pointer the table load waited for). The game's code is compiled with a patched copy of cpu.h; rt.c checks the
+# bounds at startup. Recompiles the translated code.
+CONST_FASTTAB="${CONST_FASTTAB:-0}"; FAST_DEF=()
+if [ "$CONST_FASTTAB" = 1 ]; then
+  read -r TLO TSZ < <(sed -n 's/^  {"\.text", \(0x[0-9a-f]*\)ull, \(0x[0-9a-f]*\),.*/\1 \2/p' gen/tables.c | head -1)
+  [ -n "${TLO:-}" ] && [ -n "${TSZ:-}" ] || die "CONST_FASTTAB: no .text section in gen/tables.c"
+  FAST_DEF=(-DRT_FAST_LO="${TLO}ull" -DRT_FAST_N="$(( (TSZ + 15) / 16 ))ull")
+  # all the framework's headers, so that a header including "cpu.h" (tables.h) gets the patched one too
+  mkdir -p "$OUT/genhdr"
+  for h in framework/runtime/*.h; do b="$(basename "$h")"; [ "$b" = cpu.h ] && continue
+    tr -d '\r' < "$h" > "$OUT/genhdr/$b.tmp"
+    if cmp -s "$OUT/genhdr/$b.tmp" "$OUT/genhdr/$b"; then rm -f "$OUT/genhdr/$b.tmp"; else mv "$OUT/genhdr/$b.tmp" "$OUT/genhdr/$b"; fi
+  done
+  tr -d '\r' < framework/runtime/cpu.h > "$OUT/genhdr/cpu.h.tmp"
+  tr -d '\r' < ios/patches/framework/0017-const-fast-table-cpuh.patch | patch -s "$OUT/genhdr/cpu.h.tmp"
+  if cmp -s "$OUT/genhdr/cpu.h.tmp" "$OUT/genhdr/cpu.h"; then rm -f "$OUT/genhdr/cpu.h.tmp"; else mv "$OUT/genhdr/cpu.h.tmp" "$OUT/genhdr/cpu.h"; fi
+  GAME_CFLAGS="$GAME_CFLAGS -I$R/$OUT/genhdr ${FAST_DEF[*]}"
+  echo "  CONST_FASTTAB: .text $TLO, ${FAST_DEF[1]#-DRT_FAST_N=} table entries"
+fi
 if [ "$(cat "$OUT/.game-cflags" 2>/dev/null)" != "$GAME_CFLAGS" ]; then
   rm -f "$OUT"/gen/*.o "$OUT/libgame.a"
   printf '%s' "$GAME_CFLAGS" > "$OUT/.game-cflags"
@@ -202,6 +223,8 @@ tr -d '\r' < ios/patches/framework/0001-ios-claim-guest-strip.patch | patch -s "
 tr -d '\r' < ios/patches/framework/0003-module-dir-and-tls-callbacks.patch | patch -s "$OUT/rt.c.tmp"
 # indirect calls into the translated modules (DXVK above all) found with one load instead of a binary search
 tr -d '\r' < ios/patches/framework/0011-fast-module-lookup.patch | patch -s "$OUT/rt.c.tmp"
+# the indirect call table as a static array when the code is built with constant bounds (CONST_FASTTAB=1; inert otherwise)
+tr -d '\r' < ios/patches/framework/0017-const-fast-table-rt.patch | patch -s "$OUT/rt.c.tmp"
 # SEKIRO_PROFILE=1: the functions the game's main thread spends its time in ([profile] lines every 15 s; light)
 [ "${SEKIRO_PROFILE:-0}" = 1 ] && { tr -d '\r' < ios/patches/framework/0010-main-thread-profiler.patch | patch -s "$OUT/rt.c.tmp"; }
 # diagnostics: what the game's main thread keeps running, and every thread's native calls ([sample] lines every 15 s)
@@ -290,6 +313,8 @@ APP_CFLAGS=(-O1 -g0 -w -include ios/runtime/ios_compat.h -DRT_RELAX_FP -DkAudioU
   -Iios/runtime -Iframework/runtime -Iframework/third_party/vulkan/include)
 [ "$DXVK_NATIVE" = 1 ] && APP_CFLAGS+=(-DRT_DXVK_NATIVE)   # vk_ios.c: the hooks vulkan.c's thunks do for the translated DXVK
 APP_CFLAGS+=(${PGO_APP[@]+"${PGO_APP[@]}"})   # PGO=gen: perf_ios.c writes the profile
+APP_CFLAGS+=(${FAST_DEF[@]+"${FAST_DEF[@]}"})   # CONST_FASTTAB=1: rt.c's static table and its check
+if [ "$(cat "$OUT/.fasttab-app" 2>/dev/null)" != "${FAST_DEF[*]:-}" ]; then rm -f "$OUT/app/rt.o" "$OUT/Sekiro"; printf '%s' "${FAST_DEF[*]:-}" > "$OUT/.fasttab-app"; fi
 if [ "$(cat "$OUT/.pgo-app" 2>/dev/null)" != "$PGO" ]; then rm -f "$OUT/app/perf_ios.o" "$OUT/Sekiro"; printf '%s' "$PGO" > "$OUT/.pgo-app"; fi
 if [ "$(cat "$OUT/.dxvk-native" 2>/dev/null)" != "$DXVK_NATIVE" ]; then
   rm -f "$OUT/app/vk_ios.o" "$OUT/Sekiro"
