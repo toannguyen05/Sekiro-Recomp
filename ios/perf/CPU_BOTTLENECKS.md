@@ -93,6 +93,30 @@ nhân E, nên giới hạn ở mức hệ thống vẫn có thể là nguyên nh
 RT tắt / RT 10 ms / RT 16 ms / RT + work interval (work interval cần RT; `sekiro_frame_boundary` mở interval
 16,6 ms ở bộ giới hạn khung hình của game: `tools/probes.txt` `0x1411ab887`).
 
+## 4e. Lượt 1 của phiên lập lịch (26/11, B2, `sched1-rt1.log`) và dòng `[hot]` đầu tiên
+
+Vào game ở t≈66 s: 57–60 fps trên nhân P (luồng chính 7,9–8,6 ms/khung hình, 99% trên nhân P, CPU 4,1–4,7 W) tới
+t≈121 s; t=126: 2,5 W, t=131: **0,9 W**, 44 fps, luồng chính 17,7 ms. **Luồng chính dưới ngân sách real-time 10 ms ngay
+trước khi bị chuyển** → giả thuyết "fail-safe real-time" (§4d) không khớp lượt này; khớp hơn: iOS cho ~4,5 W trong
+~60 s rồi giới hạn CPU của app ~1 W. Mục tiêu suy ra: 60 fps trong ~1 W ≈ **16–17 mJ CPU mỗi khung hình** (đang ~21 mJ
+trên nhân E ở 44–47 fps) và luồng chính < 16,7 ms trên nhân E.
+
+`[hot]` lúc 60 fps (t=105–121 s), mỗi giây:
+- **Một khóa** (`0x70000004c0`, `DLLightMutex` của bộ chạy tác vụ nhiều pha FD4) nhận gần hết tranh chấp: ~110k lần,
+  chủ yếu từ `F_14267a1c0+0x70` (43–48k, đang bị FD4JobWorker giữ 56%) và `F_142679ff0+0x38` (35–38k).
+- Chờ: `DLConditionSignal::Wait` (`F_141a5bc80`) từ `F_14267a1c0+0x54`: 136–146k lần, event manual-reset (đường nhanh 0014).
+- **Luồng chính `Sleep(0)`: ~45k lần** (≈750 mỗi khung hình) trong `F_1403f1e70+0xf5` (33–37k) và `F_1403f5160+0x45` (9k).
+
+Ghidra (project đầy đủ, `ios/build/ghidra/out/hot-b2.c`): `F_1403f1e70`/`F_1403f5160` là **barrier fork-join**: tăng
+nguyên tử bộ đếm "đã tới"; luồng chỉ số 0 (luồng chính) `while (arrived != n) Yield();` rồi đặt lại bộ đếm và
+`DLConditionSignal::Signal` thả các worker; các worker chờ chặn trên event. → luồng chính quay vòng chờ worker: trên nhân
+P đốt điện chỉ để chờ (đẩy app tới giới hạn công suất); trên nhân E chiếm thời gian của chính các worker nó chờ.
+`F_14267a1c0` (bước của bộ chạy tác vụ, gọi từ `F_14267abd0`): đếm, chờ event của worker, khóa, chuyển pha 1→2→3, đặt
+event cho 5 worker, mở khóa; `F_142679ff0`: khóa, kiểm tra, mở khóa.
+
+Hệ quả cho các lượt tiếp theo (đã sắp lại): `SEKIRO_YIELD_NAP=1` (0016: vòng `Yield()` ngủ 20 µs sau 64 lần), `RT_NCPU=6`
+(ít worker → ít luồng tranh khóa `0x70000004c0` và nhân E), cả hai, rồi mới tới RT=0 và work interval.
+
 ## 5. Giả thuyết, xếp theo khả năng có tác động
 
 | # | Giả thuyết | Bằng chứng hiện có | Cách xác nhận |
