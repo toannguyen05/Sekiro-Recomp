@@ -10,7 +10,7 @@ build-ipa.sh after 0014.
 +    if (!(++pf->hot_tick_wait & 63)) {
 +        CPU *cc = rt_cur();
 +        HObj *o0 = n >= 1 && hs[0] != ~1ull ? h_get(hs[0]) : NULL;
-+        if (cc) rt_hot_wait(rds64(cc->rsp), !o0 ? 3 : o0->type == HT_EVENT ? (o0->manual ? 0 : 1) : o0->type == HT_SEMAPHORE ? 2 : 3);
++        if (cc) rt_hot_wait(cc->rsp, !o0 ? 3 : o0->type == HT_EVENT ? (o0->manual ? 0 : 1) : o0->type == HT_SEMAPHORE ? 2 : 3);
 +    }
      if (fast && n == 1 && hs[0] != ~1ull) {
          HObj *o = h_get(hs[0]);

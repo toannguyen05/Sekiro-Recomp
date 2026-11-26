@@ -163,6 +163,18 @@ say "compile the translated code ($JOBS jobs)"
 # GAME_CFLAGS: extra flags for the game's translated code only (e.g. -DRT_ORDER_RELAXED, cpu.h's diagnostic that
 # measures what x86 memory ordering costs); a change recompiles it
 GAME_CFLAGS="${GAME_CFLAGS:-}"
+# PGO=gen: the game's translated code instrumented (IR PGO, with indirect call target profiling); the app writes
+# Documents/Sekiro.profraw every 60 s (perf_ios.c). PGO=use: compiled with ios/build/pgo/sekiro.profdata (made by
+# ios/tools/bench/pgo-merge.sh from the pulled .profraw): block layout, branch weights, inlining and indirect call
+# promotion from the measured run. Either recompiles the translated code (about 5-8 minutes).
+PGO="${PGO:-}"; PGO_LD=(); PGO_APP=()
+case "$PGO" in
+  "") ;;
+  gen) GAME_CFLAGS="$GAME_CFLAGS -fprofile-generate"; PGO_LD=(-fprofile-generate); PGO_APP=(-DRT_PGO_GEN) ;;
+  use) [ -f "$OUT/pgo/sekiro.profdata" ] || die "PGO=use: no $OUT/pgo/sekiro.profdata (ios/tools/bench/pgo-merge.sh)"
+       GAME_CFLAGS="$GAME_CFLAGS -fprofile-use=$R/$OUT/pgo/sekiro.profdata -Wno-profile-instr-unprofiled -Wno-profile-instr-out-of-date -Wno-profile-instr-missing" ;;
+  *) die "PGO=$PGO: gen or use" ;;
+esac
 if [ "$(cat "$OUT/.game-cflags" 2>/dev/null)" != "$GAME_CFLAGS" ]; then
   rm -f "$OUT"/gen/*.o "$OUT/libgame.a"
   printf '%s' "$GAME_CFLAGS" > "$OUT/.game-cflags"
@@ -274,6 +286,8 @@ APP_SRC=(ios/runtime/cocoa_ios.m ios/runtime/boot_ios.m ios/runtime/display_ios.
 APP_CFLAGS=(-O1 -g0 -w -include ios/runtime/ios_compat.h -DRT_RELAX_FP -DkAudioUnitSubType_DefaultOutput=kAudioUnitSubType_RemoteIO
   -Iios/runtime -Iframework/runtime -Iframework/third_party/vulkan/include)
 [ "$DXVK_NATIVE" = 1 ] && APP_CFLAGS+=(-DRT_DXVK_NATIVE)   # vk_ios.c: the hooks vulkan.c's thunks do for the translated DXVK
+APP_CFLAGS+=(${PGO_APP[@]+"${PGO_APP[@]}"})   # PGO=gen: perf_ios.c writes the profile
+if [ "$(cat "$OUT/.pgo-app" 2>/dev/null)" != "$PGO" ]; then rm -f "$OUT/app/perf_ios.o" "$OUT/Sekiro"; printf '%s' "$PGO" > "$OUT/.pgo-app"; fi
 if [ "$(cat "$OUT/.dxvk-native" 2>/dev/null)" != "$DXVK_NATIVE" ]; then
   rm -f "$OUT/app/vk_ios.o" "$OUT/Sekiro"
   printf '%s' "$DXVK_NATIVE" > "$OUT/.dxvk-native"
@@ -308,7 +322,7 @@ fi
 say "link $OUT/Sekiro"
 APP_OBJ=(); for s in "${APP_SRC[@]}"; do b="$(basename "${s%.*}")"; APP_OBJ+=("$OUT/app/$b.o"); done
 if stale "$OUT/Sekiro" "${APP_OBJ[@]}" "$OUT/libgame.a" "${MODS[@]}"; then
-  "${CC[@]}" ${LD_OPT[@]+"${LD_OPT[@]}"} -o "$OUT/Sekiro" "${APP_OBJ[@]}" -L"$OUT" -lgame \
+  "${CC[@]}" ${LD_OPT[@]+"${LD_OPT[@]}"} ${PGO_LD[@]+"${PGO_LD[@]}"} -o "$OUT/Sekiro" "${APP_OBJ[@]}" -L"$OUT" -lgame \
     $(printf -- '-Wl,-force_load,%s ' "${MODS[@]}") ${CXXLIB[@]+"${CXXLIB[@]}"} -Wl,-export_dynamic \
     -Wl,-rpath,@executable_path/Frameworks -Wl,-adhoc_codesign \
     -framework UIKit -framework Foundation -framework Metal -framework QuartzCore -framework AudioToolbox \

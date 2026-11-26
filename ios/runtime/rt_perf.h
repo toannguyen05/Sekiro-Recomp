@@ -41,6 +41,8 @@ void rt_perf_report(void);       // the perf thread, every 5 s
 // [hot] lines (patch 0015): where contention comes from. A contended EnterCriticalSection (lock, the guest return
 // address, the owner's guest thread id), a wait (the guest return address, the object: 0 manual-reset event, 1
 // auto-reset event, 2 semaphore, 3 other) and a Sleep(0), sampled 1 in 16 / 64 / 4 per thread.
-void rt_hot_cs(uint64_t lock, uint64_t ret, uint32_t self_tid, uint32_t owner_tid);
-void rt_hot_wait(uint64_t ret, int kind);
-void rt_hot_sleep0(uint64_t ret);
+// They take the guest rsp at the shim (the return address there, and the next code address up the guest stack: the
+// caller of a wrapper such as DLLightMutex::Lock, F_1419fbf60, through which most of the game locks).
+void rt_hot_cs(uint64_t lock, uint64_t rsp, uint32_t self_tid, uint32_t owner_tid);
+void rt_hot_wait(uint64_t rsp, int kind);
+void rt_hot_sleep0(uint64_t rsp);

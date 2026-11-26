@@ -13,7 +13,7 @@ public class ConfigureAnalysis extends GhidraScript {
     }
     @Override
     public void run() throws Exception {
-        off("Address Table");   // ran out of heap on sekiro.exe (2 GB in REA, 8 GB standalone)
+        off("Create Address Tables");   // AddressTableAnalyzer: ran out of heap on sekiro.exe (2 GB in REA, 8-10 GB standalone)
         off("Decompiler Parameter ID");
         off("Decompiler Switch Analysis");
         off("Call Convention ID");
