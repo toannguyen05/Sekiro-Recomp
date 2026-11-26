@@ -288,6 +288,8 @@ tr -d '\r' < ios/patches/framework/0013-perf-counters-handles.patch | patch -s "
 tr -d '\r' < ios/patches/framework/0014-lock-free-signaled-waits.patch | patch -s "$OUT/handles.c.tmp"
 # where waits come from ([hot] lines)
 tr -d '\r' < ios/patches/framework/0015-hot-sites-handles.patch | patch -s "$OUT/handles.c.tmp"
+# a wait on one event or semaphore that has to block sleeps on its value (SEKIRO_FUTEXWAIT=1; off by default)
+tr -d '\r' < ios/patches/framework/0018-futex-waits.patch | patch -s "$OUT/handles.c.tmp"
 # diagnostics: the objects threads poll, who made them, how often they were set ([sample] poll lines every 15 s)
 [ "$DIAG" = 1 ] && { tr -d '\r' < ios/patches/framework/0007-diagnose-polled-objects.patch | patch -s "$OUT/handles.c.tmp"; }
 # (0013) every acquisition of the handle mutex goes through hmu_lock, which counts the contended ones (and, 0014, fences)

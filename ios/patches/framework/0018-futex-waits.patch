@@ -1,0 +1,75 @@
+Futex waits (SEKIRO_FUTEXWAIT=1; off by default): a wait on one event or semaphore that has to block sleeps on the value
+itself (os_sync_wait_on_address) instead of hmu + a condition variable; SetEvent/ReleaseSemaphore wake the sleepers.
+Applied by build-ipa.sh after 0015.
+--- a/runtime/handles.c
++++ b/runtime/handles.c
+@@ -62,8 +62,26 @@
+ void h_signal_all(void) { pthread_cond_broadcast(&hcv); }
+ 
+ typedef struct WNode { pthread_cond_t *cv; struct WNode *next; } WNode;
+-void h_wake(HObj *o) { RtPerfT *pf = rt_perf_tls(); pf->set_event++; for (WNode *n = o->waiters; n; n = n->next) { pthread_cond_signal(n->cv); pf->wakes++; } }
+-static void wake_n(HObj *o, int64_t k) { RtPerfT *pf = rt_perf_tls(); pf->rel_sem++; for (WNode *n = o->waiters; n && k > 0; n = n->next, k--) { pthread_cond_signal(n->cv); pf->wakes++; } }
++// (0018) Futex waits: a wait on one event or semaphore that has to block sleeps in the kernel on the event state or the
++// semaphore count itself (os_sync_wait_on_address), without hmu or a condition variable, when SEKIRO_FUTEXWAIT=1. The
++// sleepers are counted in the object's `recursion` field, unused by events and semaphores (a mutex's): the setter
++// wakes them after it changed the value. h_wake/wake_n below call fwake.
++#include <os/os_sync_wait_on_address.h>
++#include <stdatomic.h>
++#define FWAITERS(o) ((_Atomic uint32_t *)&(o)->recursion)
++static void fwake(HObj *o, int64_t k) {
++    if (o->type != HT_EVENT && o->type != HT_SEMAPHORE) return;
++    __atomic_thread_fence(__ATOMIC_SEQ_CST);   // the value stored before, then the sleepers read (a sleeper does the reverse)
++    uint32_t w = atomic_load_explicit(FWAITERS(o), memory_order_relaxed);
++    if (!w) return;
++    void *a = o->type == HT_EVENT ? (void *)&o->state : (void *)&o->count;
++    size_t sz = o->type == HT_EVENT ? 4 : 8;
++    if (o->type == HT_EVENT && o->manual) { os_sync_wake_by_address_all(a, sz, OS_SYNC_WAKE_BY_ADDRESS_NONE); return; }
++    for (int64_t i = 0; i < k && i < (int64_t)w; i++)
++        if (os_sync_wake_by_address_any(a, sz, OS_SYNC_WAKE_BY_ADDRESS_NONE)) break;   // none left asleep
++}
++void h_wake(HObj *o) { RtPerfT *pf = rt_perf_tls(); pf->set_event++; for (WNode *n = o->waiters; n; n = n->next) { pthread_cond_signal(n->cv); pf->wakes++; } fwake(o, 1); }
++static void wake_n(HObj *o, int64_t k) { RtPerfT *pf = rt_perf_tls(); pf->rel_sem++; for (WNode *n = o->waiters; n && k > 0; n = n->next, k--) { pthread_cond_signal(n->cv); pf->wakes++; } fwake(o, k); }
+ static pthread_cond_t *self_cv(void) {
+     static __thread pthread_cond_t *cv;
+     if (!cv) { cv = malloc(sizeof *cv); pthread_cond_init(cv, NULL); }
+@@ -568,6 +586,40 @@
+                   (o->type == HT_SEMAPHORE && take_sem(o)))) {
+             pf->wait_calls++; pf->wait_immediate++; pf->wait_fast++;
+             return 0;
++        }
++        // (0018) one event or semaphore, not signaled: sleep on its value (not on the UIKit main thread, whose waits
++        // keep pumping the run loop in the general path)
++        static int futex = -1;
++        if (futex < 0) { const char *e = getenv("SEKIRO_FUTEXWAIT"); futex = e && *e == '1'; }
++        if (futex && o && ms != 0 && (o->type == HT_EVENT || o->type == HT_SEMAPHORE) && !pthread_main_np()) {
++            int ev = o->type == HT_EVENT;
++            void *a = ev ? (void *)&o->state : (void *)&o->count;
++            size_t sz = ev ? 4 : 8;
++            uint64_t deadline = 0;
++            if (ms != 0xFFFFFFFFu) { static mach_timebase_info_data_t tb; if (!tb.denom) mach_timebase_info(&tb);
++                                     deadline = mach_absolute_time() + (uint64_t)ms * 1000000u * tb.denom / tb.numer; }
++            int got = 0;
++            for (;;) {
++                if (ev ? (o->manual ? __atomic_load_n(&o->state, __ATOMIC_ACQUIRE) != 0 : take_event(o)) : take_sem(o)) { got = 1; break; }
++                atomic_fetch_add_explicit(FWAITERS(o), 1, memory_order_relaxed);
++                __atomic_thread_fence(__ATOMIC_SEQ_CST);   // counted as a sleeper, then the value read (the setter: the reverse)
++                int nonzero = ev ? __atomic_load_n(&o->state, __ATOMIC_RELAXED) != 0 : __atomic_load_n(&o->count, __ATOMIC_RELAXED) > 0;
++                int r = 0;
++                if (!nonzero) {
++                    r = deadline ? os_sync_wait_on_address_with_deadline(a, 0, sz, OS_SYNC_WAIT_ON_ADDRESS_NONE, OS_CLOCK_MACH_ABSOLUTE_TIME, deadline)
++                                 : os_sync_wait_on_address(a, 0, sz, OS_SYNC_WAIT_ON_ADDRESS_NONE);
++                }
++                atomic_fetch_sub_explicit(FWAITERS(o), 1, memory_order_relaxed);
++                if (r < 0 && errno == ETIMEDOUT) {
++                    if (ev ? (o->manual ? __atomic_load_n(&o->state, __ATOMIC_ACQUIRE) != 0 : take_event(o)) : take_sem(o)) got = 1;
++                    break;
++                }
++            }
++            uint64_t dt = rt_now_ns() - t0;
++            pf->wait_calls++;
++            if (got) { if (dt > 20000) { pf->wait_blocked++; pf->wait_blocked_ns += dt; } else pf->wait_immediate++; return 0; }
++            pf->wait_timeouts++; pf->wait_blocked++; pf->wait_blocked_ns += dt;
++            return 0x102;
+         }
+     }
+     uint32_t r = h_wait_impl(n, hs, all, ms);
