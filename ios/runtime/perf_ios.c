@@ -223,11 +223,11 @@ static void sync_window(double frames, double secs) {
 #define PS(f) ((double)all.f / secs)
 #define MS(f) ((double)all.f / 1e6 / secs)
     rt_log("[sync] t=%.1f per second: cs slow %.0f (spun %.0f, parked %.0f for %.2f ms) wakes %.0f | handle mutex contended %.0f"
-           " (%.2f ms) | waits %.0f (at once %.0f, failed polls %.0f, blocked %.0f for %.1f ms, timeouts %.0f) | SetEvent %.0f"
+           " (%.2f ms) | waits %.0f (at once %.0f, lock-free %.0f, failed polls %.0f, blocked %.0f for %.1f ms, timeouts %.0f) | SetEvent %.0f"
            " ReleaseSemaphore %.0f, threads woken %.0f | SRW waits %.0f (%.2f ms), CV sleeps %.0f (%.1f ms) | Sleep(0) %.0f"
            " Sleep(n) %.0f (%.0f ms), SwitchToThread %.0f (naps %.0f)\n",
            tnow(), PS(cs_slow), PS(cs_spun), PS(cs_park), MS(cs_park_ns), PS(cs_wake), PS(hmu_contended), MS(hmu_wait_ns),
-           PS(wait_calls), PS(wait_immediate), PS(wait_poll_fail), PS(wait_blocked), MS(wait_blocked_ns), PS(wait_timeouts),
+           PS(wait_calls), PS(wait_immediate), PS(wait_fast), PS(wait_poll_fail), PS(wait_blocked), MS(wait_blocked_ns), PS(wait_timeouts),
            PS(set_event), PS(rel_sem), PS(wakes), PS(srw_wait), MS(srw_wait_ns), PS(cv_sleep), MS(cv_sleep_ns),
            PS(sleep0), PS(sleepn), MS(sleepn_ns), PS(yields), PS(naps));
 #undef PS

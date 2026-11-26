@@ -50,7 +50,7 @@ def parse(path):
             rec = {"t": t}
             for key, pat in (("cs_slow", r"cs slow " + NUM), ("cs_park_ms", r"parked " + NUM + " for " + NUM),
                              ("hmu", r"handle mutex contended " + NUM), ("hmu_ms", r"handle mutex contended " + NUM + r" \(" + NUM),
-                             ("waits", r"\| waits " + NUM), ("polls", r"failed polls " + NUM), ("blocked", r"blocked " + NUM + " for"),
+                             ("waits", r"\| waits " + NUM), ("lockfree", r"lock-free " + NUM), ("hmu_contended", r"handle mutex contended " + NUM), ("polls", r"failed polls " + NUM), ("blocked", r"blocked " + NUM + " for"),
                              ("woken", r"threads woken " + NUM), ("yield", r"SwitchToThread " + NUM), ("sleep0", r"Sleep\(0\) " + NUM)):
                 m = re.search(pat, line)
                 if m: rec[key] = float(m.group(m.lastindex))
@@ -115,7 +115,7 @@ def summarize(w):
                      ("watts", "power W"), ("pcore_pct", "P-core time %"), ("instr_p", "P-core instr %")):
             r[n] = statistics.mean(p[k] for p in pw)
     if w["sync"]:
-        for k in ("cs_slow", "cs_park_ms", "hmu", "hmu_ms", "waits", "polls", "blocked", "woken", "yield", "sleep0"):
+        for k in ("cs_slow", "cs_park_ms", "hmu", "hmu_ms", "waits", "lockfree", "polls", "blocked", "woken", "yield", "sleep0"):
             vals = [s[k] for s in w["sync"] if k in s]
             if vals: r["sync " + k + "/s"] = statistics.mean(vals)
     mains = [s["main"] for s in w["syncg"] if "main" in s]

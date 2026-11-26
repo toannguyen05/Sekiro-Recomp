@@ -244,11 +244,21 @@ sed -i 's|^    for (int i = 1; i < NH; i++) if (!htab\[i\]) { htab\[i\] = o; o->
 grep -q "static int next = 1;" "$OUT/handles.c.tmp" || die "handles.c: h_new's slot search not found"
 # counters of the handle mutex, the waits, wakes, SRW locks and condition variables ([sync] lines, perf_ios.c)
 tr -d '\r' < ios/patches/framework/0013-perf-counters-handles.patch | patch -s "$OUT/handles.c.tmp"
+# a wait on one event or semaphore that is already signaled returns without the handle mutex (SEKIRO_FASTWAIT=0: off)
+tr -d '\r' < ios/patches/framework/0014-lock-free-signaled-waits.patch | patch -s "$OUT/handles.c.tmp"
 # diagnostics: the objects threads poll, who made them, how often they were set ([sample] poll lines every 15 s)
 [ "$DIAG" = 1 ] && { tr -d '\r' < ios/patches/framework/0007-diagnose-polled-objects.patch | patch -s "$OUT/handles.c.tmp"; }
-# (0013) every acquisition of the handle mutex goes through hmu_lock, which counts the contended ones
+# (0013) every acquisition of the handle mutex goes through hmu_lock, which counts the contended ones (and, 0014, fences)
 sed -i 's/pthread_mutex_lock(&hmu)/hmu_lock()/g' "$OUT/handles.c.tmp"
 grep -q "pthread_mutex_lock(&hmu)" "$OUT/handles.c.tmp" && die "handles.c: hmu_lock not applied"
+# (0014) the event and semaphore stores the fast path races with are atomic: SetEvent's a release store, ResetEvent's
+# a relaxed one, ReleaseSemaphore's count change a compare-and-swap (sem_release)
+sed -i 's/if (o) { o->state = 1; h_wake(o); }/if (o) { __atomic_store_n(\&o->state, 1, __ATOMIC_RELEASE); h_wake(o); }/' "$OUT/handles.c.tmp"
+grep -q "__atomic_store_n(&o->state, 1, __ATOMIC_RELEASE); h_wake(o); }" "$OUT/handles.c.tmp" || die "handles.c: SetEvent store not found"
+sed -i 's/if (o) o->state = 0;/if (o) __atomic_store_n(\&o->state, 0, __ATOMIC_RELAXED);/' "$OUT/handles.c.tmp"
+grep -q "if (o) __atomic_store_n(&o->state, 0, __ATOMIC_RELAXED);" "$OUT/handles.c.tmp" || die "handles.c: ResetEvent store not found"
+sed -i 's/if (o) { if (A2) wr32(A2, (uint32_t)o->count); o->count += (int32_t)A1; if (o->max && o->count > o->max) o->count = o->max; wake_n(o, (int32_t)A1); }/if (o) { int64_t prev = sem_release(o, (int32_t)A1); if (A2) wr32(A2, (uint32_t)prev); wake_n(o, (int32_t)A1); }/' "$OUT/handles.c.tmp"
+grep -q "int64_t prev = sem_release(o, (int32_t)A1);" "$OUT/handles.c.tmp" || die "handles.c: ReleaseSemaphore count change not found"
 keep "$OUT/handles.c"
 
 # the app: iOS layer, the framework runtime (as the DOOM iOS target), the game's own sources

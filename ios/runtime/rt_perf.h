@@ -23,6 +23,8 @@ typedef struct RtPerfT {
     uint64_t srw_wait, srw_wait_ns, cv_sleep, cv_sleep_ns;
     // Sleep(0), Sleep(n > 0) (and the time asked), SwitchToThread, and its naps (a wait loop: kernel32.c)
     uint64_t sleep0, sleepn, sleepn_ns, yields, naps;
+    // waits satisfied by h_wait's lock-free fast path (0014), a part of wait_immediate
+    uint64_t wait_fast;
     int group;   // RTP_*: from the thread's name (rt_perf_name)
 } RtPerfT;
 
