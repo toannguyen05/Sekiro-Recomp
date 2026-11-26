@@ -1,0 +1,35 @@
+Sleep(0) in a wait loop naps 20 us after 64 quick calls in a row (SEKIRO_YIELD_NAP=1; off by default), as SwitchToThread
+does: the engine's poll + Yield() loops stop keeping a core busy. Applied by build-ipa.sh after 0015.
+--- a/runtime/kernel32.c
++++ b/runtime/kernel32.c
+@@ -99,13 +99,28 @@
+     struct timespec ts = { ms / 1000, (long)(ms % 1000) * 1000000 };
+     while (nanosleep(&ts, &ts) && errno == EINTR) {}
+ }
++// (ios patch 0016) Sleep(0) in a wait loop. The engine waits with "poll; Yield()" loops (Yield is sub_141a3c2c0, a tail jump
++// to Sleep(0); ~23 such loops, ios/perf/REA_ANALYSIS.md), and sched_yield returns at once when nothing else waits for
++// the core: the loop then keeps a core busy until the other thread is done. With SEKIRO_YIELD_NAP=1, once a thread
++// has called Sleep(0) more than 64 times in a row less than 50 us apart it naps 20 us instead (as SwitchToThread does
++// below): at most ~20 us later out of the wait, the core free meanwhile. Off by default (A/B).
++static void yield0(void) {
++    static int nap = -1; if (nap < 0) { const char *e = getenv("SEKIRO_YIELD_NAP"); nap = e && *e == '1'; }
++    static __thread uint64_t last; static __thread uint32_t run;
++    if (!nap) { sched_yield(); return; }
++    uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
++    run = now - last < 50000 ? run + 1 : 0;
++    last = now;
++    if (run > 64) { rt_perf_tls()->naps++; struct timespec ts = { 0, 20000 }; nanosleep(&ts, NULL); }
++    else sched_yield();
++}
+ static void count_sleep(uint32_t ms) {
+     RtPerfT *pf = rt_perf_tls();
+     if (!ms) pf->sleep0++;
+     else { pf->sleepn++; if (ms != 0xFFFFFFFFu) pf->sleepn_ns += (uint64_t)ms * 1000000u; }
+ }
+-void I_kernel32_dll_Sleep(CPU *c) { uint32_t ms = (uint32_t)A0; long_sleep_note(c, ms); count_sleep(ms); if (!ms) rt_hot_sleep0(c->rsp); if (ms) sleep_ms(ms); else sched_yield(); }
+-void I_kernel32_dll_SleepEx(CPU *c) { uint32_t ms = (uint32_t)A0; long_sleep_note(c, ms); count_sleep(ms); if (!ms) rt_hot_sleep0(c->rsp); if (ms) sleep_ms(ms); else sched_yield(); RET(0); }
++void I_kernel32_dll_Sleep(CPU *c) { uint32_t ms = (uint32_t)A0; long_sleep_note(c, ms); count_sleep(ms); if (!ms) rt_hot_sleep0(c->rsp); if (ms) sleep_ms(ms); else yield0(); }
++void I_kernel32_dll_SleepEx(CPU *c) { uint32_t ms = (uint32_t)A0; long_sleep_note(c, ms); count_sleep(ms); if (!ms) rt_hot_sleep0(c->rsp); if (ms) sleep_ms(ms); else yield0(); RET(0); }
+ // The engine waits for frame/job completion in `while (flag) SwitchToThread();` loops. Yielding in a tight
+ // loop keeps a core busy (and on Apple Silicon competes with the job workers for performance cores), so once a
+ // thread has yielded many times in a row within microseconds it naps briefly instead: at most ~20 us of extra
