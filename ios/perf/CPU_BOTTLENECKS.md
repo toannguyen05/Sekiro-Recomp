@@ -64,6 +64,24 @@ FD4JobWorker 6,6 (BENCHMARK_RESULTS.md §5). Đồng bộ: 230.000–540.000 l�
 qua mutex toàn cục; 64.000–165.000 lần critical section tranh chấp mỗi giây (THREADING_OPTIMIZATION.md §4).
 Đây là lý do của thay đổi đầu tiên (patch 0014).
 
+## 4c. Vì sao 60 fps lúc đầu rồi tụt còn ~47 (A/B 26/11, `ab1-on.log`, `ab4-off.log`)
+
+Đứng yên trong cùng cảnh, **số lệnh mỗi khung hình không đổi** (~250–260 M): game không làm thêm việc. Cái đổi là chỗ
+chạy:
+
+| ab1-on, lúc | fps | lệnh M/khung hình | lệnh trên nhân P | năng lượng CPU/khung hình | công suất CPU | luồng chính |
+|---|---|---|---|---|---|---|
+| 116–121 s | 60 | 259–260 | 60–62% | 78–80 mJ | ~4,7 W | 8,4 ms, 99% trên nhân P |
+| 131 s về sau | 47–48 | 251–258 | 3–7% | ~20 mJ | ~1 W | ~17 ms, phần lớn trên nhân E |
+
+ab4-off cho cùng hình dạng (60 fps ở ~4,2 W, rồi phần nhân P giảm dần 74% → 41% → 0%, fps 60 → 58 → 47 → 43).
+Thermal 0 suốt, không tiết kiệm pin: **iOS giới hạn công suất CPU của app** sau vài chục giây ở ~4–5 W, và chuyển cả
+luồng chính sang nhân E. Ở 60 fps trên nhân P, app cần ~70–80 mJ CPU mỗi khung hình.
+
+Hệ quả: 60 fps ổn định cần (a) iOS giữ luồng chính trên nhân P (work interval: A/B `bench60-ab-workgroup.env`), hoặc
+(b) giảm năng lượng CPU mỗi khung hình đủ nhiều để không vượt giới hạn (GXWorker ~22–29 ms/khung hình là nhóm lớn
+nhất), hoặc cả hai. Không có số nào cho thấy giảm đồ họa sẽ giải quyết (đã ở LOW).
+
 ## 5. Giả thuyết, xếp theo khả năng có tác động
 
 | # | Giả thuyết | Bằng chứng hiện có | Cách xác nhận |
