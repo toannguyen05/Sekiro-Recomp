@@ -134,21 +134,50 @@ Profile (lượt 7, `[sample]`): CPU **trong kernel** (syscall) 1,3–2,6 nhân,
 
 ## 10. A/B futex (patch 0018, B4, 26/11, `futex*.log`)
 
-Lần mở 2 (tắt) gặp lỗi giữ vùng nhớ guest lúc khởi động ("the guest address range 0x140000000 was not available": lỗi
-thỉnh thoảng có từ trước, không liên quan B4); còn 3 lượt bật (1, 3, 5), 1 lượt tắt (4). Sau khi bị hạ công suất:
+Lần mở 2 (tắt) không vào được game: lỗi giữ vùng nhớ guest lúc khởi động ("the guest address range 0x140000000 was
+not available", lỗi thỉnh thoảng có từ trước, không liên quan B4). Còn 3 lượt bật (1, 3, 5) và 1 lượt tắt (4).
+
+**0018 có chạy**: khi bật, số lần đánh thức qua condition variable giảm từ ~500 xuống ~5 mỗi khung hình, tranh chấp
+`hmu` từ 36–41 xuống 7–10 mỗi khung hình (26–32 → 4–8 ms chờ mỗi giây); số lần chờ bị chặn mỗi khung hình không đổi
+(~220–228): vẫn những lần chờ đó, giờ ngủ trên futex.
+
+**Không đo được tác dụng (≤ 3%).** Các lượt khác nhau trước hết ở mức CPU iOS cho sau khi hạ, không phải ở cờ:
 
 | | 1 bật | 3 bật | 5 bật | 4 tắt |
 |---|---|---|---|---|
-| trần công suất CPU | 1,01 W | 0,98 W | 0,83 W | 0,79 W |
-| fps | 52,1 | 47,0 | 42,8 | 41,5 |
-| mJ/khung hình | 19,4 | 20,9 | 19,4 | 19,1 |
-| lệnh M/khung hình | 216 | 254 | 262 | 267 |
-| CPU ms/khung hình (main / GXWorker / tổng) | 14,0 / 15,9 / 70,6 | 16,0 / 29,5 / 87,8 | 19,2 / 29,7 / 92,9 | 19,7 / 30,3 / 94,2 |
+| bị hạ sau khi vào game | 65 s | 60 s | 20 s | 25 s |
+| công suất CPU sau đó | 0,76–0,99 W; từ +35 s: 1,0–1,16 W | 0,92–0,99 W | 0,83 W | 0,74–0,92 W |
+| phần lệnh trên nhân P | 0–8%; từ +35 s: 17–30% | 5–9% | 3% | 0–7% |
+| fps | 38–51; từ +35 s: 54–56 | 47 | 42,8 | 36–44 (TB 41,5) |
+| luồng chính ms/khung hình | 16–23; từ +35 s: 11–12 | 16,0 | 19,2 | 17–25 (TB 19,7) |
 
-**Không kết luận được**: trần công suất giảm dần trong phiên (1,01 → 0,79 W, dù có nghỉ giữa các lượt) và fps theo
-trần; năng lượng mỗi khung hình như nhau, số lệnh −2…5% khi bật (trong dao động). 0018 để tắt mặc định.
+Cặp so được với nhau (5 bật, 4 tắt: cùng ~0,8 W, nhân P ≤ 3%): CPU 92,9 / 94,2 ms, lệnh 262 / 267 M, năng lượng
+19,4 / 19,1 mJ, GXWorker 29,7 / 30,3 ms mỗi khung hình; lượt 5 chỉ có 15 s sau khi hạ. Trước khi hạ cũng vậy:
+49,2–49,9 so với 50,2 ms CPU mỗi khung hình. 0018 để tắt mặc định.
 
-Quan hệ rút ra từ mọi phiên: **fps bền ≈ trần công suất CPU / năng lượng CPU mỗi khung hình** (0,98 W / 20,9 mJ ≈ 47 fps).
-Với trần 0,8–1,0 W, 60 fps cần ≤ 13–16 mJ mỗi khung hình (đang 19–21 mJ): giảm 25–35% năng lượng CPU mỗi khung hình.
-Mọi thay đổi ở mức đồng bộ/lập lịch (0014, 0016, 0018, `RT_NCPU`) đã thử chỉ đổi vài %. Còn lại: giảm lệnh mỗi khung
-hình (PGO, code generator) và việc của GXWorker/dxvk-cs.
+### Sau khi bị hạ: những gì đo được (không giả định cơ chế)
+
+| | trước khi hạ (mọi lượt) | sau khi hạ (lượt 4, nhân P ~0%) |
+|---|---|---|
+| công suất CPU | 3,2–4,3 W | 0,74–0,92 W |
+| xung hiệu dụng (chu kỳ / thời gian CPU) | 3,0–3,2 GHz | 2,1 GHz |
+| IPC | 1,6 | 1,35 |
+| số nhân bận trung bình | 2,5–2,9 | 3,9 |
+| runnable / CPU mỗi khung hình (`ri_runnable_time`) | 71 / 50 ms | 175 / 94 ms |
+| lệnh mỗi khung hình | 240–253 M | 255–267 M |
+
+Thermal 0, không bật tiết kiệm pin. Sau khi hạ, việc như cũ nhưng chạy trên nhân E ở ~2,1 GHz, và các luồng sẵn sàng
+chạy phải chờ nhân nhiều hơn hẳn: iOS cho app ít CPU hơn. **Cơ chế chưa xác lập** (ngân sách điện năng, điều khiển
+nhiệt độ vỏ máy trước khi `thermalState` đổi, hay cách iOS xếp loại luồng), và mức đó đổi giữa các lượt và ngay trong
+một lượt (lượt 1 được trả lại một phần nhân P sau 35 s).
+
+(Bản trước của mục này coi "fps ≈ công suất / năng lượng mỗi khung hình" là một phát hiện: đó là định nghĩa, không
+chứng minh gì.)
+
+Điều kiện cho 60 fps, **nếu** iOS vẫn cho như lượt 4 (~4 nhân E ở ~2,1 GHz): tổng CPU ≤ ~4 × 16,7 ≈ 66 ms mỗi khung
+hình (đang 94) và luồng chính ≤ ~14 ms (đang 18–20), tức bớt ~30% việc. iOS có thể đổi mức cho khi tải đổi; chỉ đo mới
+biết. Mọi thay đổi đồng bộ/lập lịch đã thử (0014, 0016, 0018, `RT_NCPU`) chỉ đổi vài %; `SEKIRO_YIELD_NAP` (0016) chưa
+được đo sau khi hạ (lượt đó mất log). Còn lại: bớt lệnh của code đã dịch (PGO, generator) và việc của GXWorker/dxvk-cs.
+
+Cách đo từ giờ: so giữa các lần mở bị lẫn với mức CPU iOS cho. Cờ runtime: đổi luân phiên trong cùng một lượt; bản
+build khác nhau (PGO): xếp ABBA và chỉ so các cửa sổ cùng mức (công suất, phần nhân P).

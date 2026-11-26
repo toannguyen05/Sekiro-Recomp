@@ -30,8 +30,8 @@ nên % của chúng không so trực tiếp được với main/dxvk-cs về nhi
 ## 2. Xung CPU
 
 Probe CPU (cùng một đoạn tính toán, đo mỗi 5 s): ở 60 fps dao động 4,1–6,1 ms (xung bị hạ tới ~1,5 lần), ở
-40 fps đứng yên ~4,0 ms. `thermal` luôn là 0 trong cả hai. Kết luận: iOS hạ xung nhân P do giới hạn điện năng
-khi tải cao, trước khi báo nóng; fps 60 dao động theo. Giảm tổng công việc CPU (mọi luồng) là cách giữ xung cao
+40 fps đứng yên ~4,0 ms. `thermal` luôn là 0 trong cả hai: xung bị hạ khi tải cao, trước khi báo nóng; fps 60 dao
+động theo. Cơ chế chưa xác lập (BENCHMARK_RESULTS.md §10). Giảm tổng công việc CPU (mọi luồng) là cách giữ xung cao
 cho luồng chính.
 
 ## 3. Sửa lại các diễn giải trước
@@ -75,8 +75,8 @@ chạy:
 | 131 s về sau | 47–48 | 251–258 | 3–7% | ~20 mJ | ~1 W | ~17 ms, phần lớn trên nhân E |
 
 ab4-off cho cùng hình dạng (60 fps ở ~4,2 W, rồi phần nhân P giảm dần 74% → 41% → 0%, fps 60 → 58 → 47 → 43).
-Thermal 0 suốt, không tiết kiệm pin: **iOS giới hạn công suất CPU của app** sau vài chục giây ở ~4–5 W, và chuyển cả
-luồng chính sang nhân E. Ở 60 fps trên nhân P, app cần ~70–80 mJ CPU mỗi khung hình.
+Thermal 0 suốt, không tiết kiệm pin: sau vài chục giây ở ~4–5 W, **CPU của app bị hạn chế** (~1 W, cả luồng chính sang
+nhân E). Cơ chế chưa xác lập (BENCHMARK_RESULTS.md §10). Ở 60 fps trên nhân P, app cần ~70–80 mJ CPU mỗi khung hình.
 
 Hệ quả: 60 fps ổn định cần (a) iOS giữ luồng chính trên nhân P (work interval: A/B `bench60-ab-workgroup.env`), hoặc
 (b) giảm năng lượng CPU mỗi khung hình đủ nhiều để không vượt giới hạn (GXWorker ~22–29 ms/khung hình là nhóm lớn
@@ -97,9 +97,9 @@ RT tắt / RT 10 ms / RT 16 ms / RT + work interval (work interval cần RT; `se
 
 Vào game ở t≈66 s: 57–60 fps trên nhân P (luồng chính 7,9–8,6 ms/khung hình, 99% trên nhân P, CPU 4,1–4,7 W) tới
 t≈121 s; t=126: 2,5 W, t=131: **0,9 W**, 44 fps, luồng chính 17,7 ms. **Luồng chính dưới ngân sách real-time 10 ms ngay
-trước khi bị chuyển** → giả thuyết "fail-safe real-time" (§4d) không khớp lượt này; khớp hơn: iOS cho ~4,5 W trong
-~60 s rồi giới hạn CPU của app ~1 W. Mục tiêu suy ra: 60 fps trong ~1 W ≈ **16–17 mJ CPU mỗi khung hình** (đang ~21 mJ
-trên nhân E ở 44–47 fps) và luồng chính < 16,7 ms trên nhân E.
+trước khi bị chuyển** → giả thuyết "fail-safe real-time" (§4d) không khớp lượt này; khớp hơn: một hạn chế ở mức
+hệ thống sau ~60 s ở ~4,5 W (~1 W sau đó). Mục tiêu, nếu mức đó giữ nguyên: luồng chính < 16,7 ms trên nhân E và ít
+việc hơn ~30% (BENCHMARK_RESULTS.md §10).
 
 `[hot]` lúc 60 fps (t=105–121 s), mỗi giây:
 - **Một khóa** (`0x70000004c0`, `DLLightMutex` của bộ chạy tác vụ nhiều pha FD4) nhận gần hết tranh chấp: ~110k lần,

@@ -88,6 +88,14 @@ Phần lớn khóa của engine đi qua `DLLightMutex::Lock` (`F_1419fbf60`, REA
 cho biết từng khóa bị tranh chấp: địa chỉ khóa, hàm gọi (hai cấp: qua hàm bọc tới người gọi thật), nhóm luồng đang giữ.
 Chưa đổi cơ chế khóa: chưa có bằng chứng khóa nào, giữ bao lâu.
 
+## 5c. Chờ futex (patch 0018, `SEKIRO_FUTEXWAIT=1`, tắt mặc định)
+
+Một lần chờ trên một event hoặc semaphore phải chặn thì ngủ bằng `os_sync_wait_on_address` trên chính giá trị đó, không
+qua `hmu` và condition variable; SetEvent/ReleaseSemaphore luôn đánh thức cả hai kiểu người chờ (đổi cờ lúc chạy vẫn an
+toàn). Trên Mac: CPU mỗi job −14%, thời gian kernel −25%. Trên iPad (BENCHMARK_RESULTS.md §10): đánh thức qua condition
+variable ~500 → ~5 mỗi khung hình, tranh chấp `hmu` −75–80%, nhưng CPU, lệnh và năng lượng mỗi khung hình chênh ≤ 3%:
+không đo được tác dụng.
+
 ## 6. Các thay đổi tiếp theo, chỉ làm khi `[sync]` cho thấy cần
 
 | Thay đổi | Điều kiện kích hoạt | Rủi ro phải kiểm |
