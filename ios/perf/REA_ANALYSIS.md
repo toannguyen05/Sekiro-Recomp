@@ -28,8 +28,10 @@ npx -y rea-agents@6.10.1 setup --client claude_code --yes
   `ios/tools/ghidra/ConfigureAnalysis.java` (tắt các analyzer chạy decompiler trên toàn bộ 237k hàm).
 - Project (gitignore, chứa code game decompile: **không bao giờ commit**):
   - `ios/build/ghidra/quick`: import không phân tích (40 s), decompile theo yêu cầu.
-  - `ios/build/ghidra/full`: phân tích đầy đủ (RTTI, .pdata, tham chiếu). Lần đầu chết vì heap 2 GB
-    (`OutOfMemoryError`; biến đúng là `GHIDRA_HEADLESS_MAXMEM`, không phải `MAXMEM`), chạy lại với 8 GB.
+  - `ios/build/ghidra/full`: phân tích đầy đủ (RTTI, .pdata, tham chiếu). **Không chạy xong trên máy Mac 16 GB**:
+    hết heap với 2 GB (biến đúng là `GHIDRA_HEADLESS_MAXMEM`, không phải `MAXMEM`) và cả với 8 GB
+    (`OutOfMemoryError` khi áp data type archive). Dùng project `quick` (decompile theo yêu cầu); phân tích đầy đủ cần
+    máy nhiều RAM hơn hoặc quy trình checkpoint của REA.
 - Lệnh:
   ```bash
   GHIDRA_HEADLESS_MAXMEM=3G /opt/homebrew/Cellar/ghidra/12.2/libexec/support/analyzeHeadless \
@@ -57,4 +59,4 @@ Các hàm khác trong `ios/build/ghidra/out/hot-old2.c` (GXWorker `F_140382090`,
 ## 4. Chưa biết
 
 - Hàm nào nóng nhất với bản build hiện tại (DXVK native): cần phiên profile trên iPad (`profile60.env`).
-- Tên class (RTTI) của các hàm trên: chờ project `full` phân tích xong.
+- Tên class (RTTI) của các hàm trên: cần phân tích đầy đủ (xem §2).
