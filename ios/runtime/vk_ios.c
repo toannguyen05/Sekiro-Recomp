@@ -187,17 +187,9 @@ static VkResult VKAPI_CALL present(VkQueue q, const VkPresentInfoKHR *pi) {
     static uint64_t n;
     if (++n == 1 || n == 10 || n % 600 == 0 || r != VK_SUCCESS) rt_log("[vulkan] present #%llu -> %d\n", (unsigned long long)n, r);
     static int fps_on = -1; if (fps_on < 0) fps_on = getenv("RT_FPS") != NULL;
-    if (fps_on) {   // as vulkan.c: frame rate and worst frame every 5 s
-        static uint64_t t0, last, worst, frames;
-        uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
-        if (!t0) t0 = last = now;
-        if (now - last > worst) worst = now - last;
-        last = now; frames++;
-        if (now - t0 >= 5000000000ull) {
-            rt_log("[fps] %.1f fps, avg %.2f ms, worst %.2f ms\n", frames * 1e9 / (now - t0), (now - t0) / 1e6 / frames, worst / 1e6);
-            t0 = now; frames = 0; worst = 0;
-        }
-    }
+    // frame rate, frame time percentiles and hitches every 5 s, and the frame count the [cpu]/[power]/[sync] lines
+    // divide by (perf_ios.c)
+    if (fps_on) { void rt_frame_presented(void); rt_frame_presented(); }
     return r;
 }
 static PFN_vkVoidFunction device_hook(const char *name, PFN_vkVoidFunction f) {

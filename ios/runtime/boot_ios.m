@@ -14,6 +14,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include "rt.h"
+#include "rt_perf.h"
 #include "cocoa.h"
 #include "game.h"
 
@@ -122,6 +123,7 @@ static void low_qos(const char *name) {
 }
 void rt_thread_named(const char *name) {   // kernel32.c / handles.c, on the named thread
     if (!name) return;
+    rt_perf_name(name);   // its group in the [sync] lines (perf_ios.c)
     low_qos(name);
     int rt = 0;
     if (g_rt && name_listed(name, "SEKIRO_RT_THREADS", "dxvk-cs")) rt = set_realtime(name);
@@ -187,6 +189,7 @@ static void *game_thread(void *arg) {
 #include <os/proc.h>
 #include <dispatch/dispatch.h>
 static mach_port_t g_ui_main;
+mach_port_t rt_ui_main_port;   // perf_ios.c's [cpu] lines
 static void thread_label(thread_act_t t, char *name, size_t n) {
     if (t == g_ui_main) { snprintf(name, n, "ui-main"); return; }
     thread_identifier_info_data_t ii; mach_msg_type_number_t c = THREAD_IDENTIFIER_INFO_COUNT;
@@ -318,29 +321,42 @@ static void *perf_thread(void *arg) {
         { extern double cocoa_dl_interval_ms; extern int cocoa_dl_count;
           if (cocoa_dl_count) { o += snprintf(line + o, sizeof line - (size_t)o, " displayLink=%.2fms", cocoa_dl_interval_ms / cocoa_dl_count); cocoa_dl_interval_ms = 0; cocoa_dl_count = 0; } }
         rt_log("%s\n", line);
+        rt_perf_report();   // [cpu], [power] and [sync] lines (perf_ios.c)
     }
     return NULL;
 }
 
-// Sampling profiler (SEKIRO_SAMPLE=1 in the environment file): where each busy thread's time goes, from its program
-// counter. Every 2 ms the PC of each thread that used at least 2 % of a core in the last second (the list is renewed
-// every second; thread_get_state holds the thread just long enough to read its registers). Every 15 s, per thread
-// name: the share of samples in the kernel (blocked or in a system call) and, of the rest, the shares in translated
-// DXVK (dxgi/d3d11 module range), the translated game, the other translated modules (fmod, oodle, bink), the runtime
-// (everything else in the app: rt, win32, vk_ios, native helpers), KosmicKrisp, Metal and the other system
-// libraries, with the most frequent functions; then the cores each category used, summed over the threads.
+// Sampling profiler (SEKIRO_SAMPLE=1 in the environment file): where each thread's time goes, from its program
+// counter. Every 2 ms each thread that used at least 2 % of a core in the last second (the list is renewed every
+// second) is sampled: blocked (not running: its run state) or its PC (thread_get_state). Every 15 s, per thread name:
+// the share of samples blocked, running in the kernel (libsystem_kernel: system calls) and, of the rest (busy), the
+// shares in translated DXVK (dxgi/d3d11 module range), the translated game, the other translated modules (fmod,
+// oodle, bink), the runtime (everything else in the app: rt, win32, vk_ios, native helpers), KosmicKrisp, Metal and
+// the other system libraries, with the most frequent functions; then which translated game functions called the
+// runtime, kernel and system code the thread ran (the first return address in the frame chain that is translated
+// code), and the cores each category used, summed over the threads. A thread blocked in an IOKit call (a Metal wait)
+// counts as blocked, not as busy in "system" as it did before.
+// The cumulative counts of every translated function sampled go to Documents/Sekiro-profile.txt at each report
+// (the hot code for an order file or for choosing what to look at).
 #include <dlfcn.h>
 #include <time.h>
 #define SMP_LABELS 48
 #define SMP_SLOTS 8192
+#define SMP_CSLOTS 1024
 enum { SMP_KERNEL, SMP_DXVK, SMP_GAME, SMP_LIBS, SMP_RUNTIME, SMP_KK, SMP_METAL, SMP_SYSTEM, SMP_OTHER, SMP_NCAT };
 static const char *const smp_cat_name[SMP_NCAT] = {
     "kernel", "DXVK", "game", "fmod/oodle/bink", "runtime", "KosmicKrisp", "Metal", "system", "other" };
 typedef struct { uint64_t pc; uint32_t n; } SmpSlot;
-typedef struct { char name[32]; uint64_t samples, dropped; SmpSlot slot[SMP_SLOTS]; } SmpLabel;
+typedef struct {
+    char name[32]; uint64_t samples, blocked, dropped, ncaller, nnocaller;
+    SmpSlot slot[SMP_SLOTS];
+    SmpSlot caller[SMP_CSLOTS];   // return addresses into translated code, for the samples outside it
+} SmpLabel;
 static SmpLabel *smp_labels;
 static int smp_nlabels;
 static const void *smp_exe;
+static uint64_t smp_game_lo, smp_game_hi;   // host code of the translated game functions (gfuncs)
+static uint64_t smp_mod_lo[8], smp_mod_hi[8]; static int smp_nmod;   // and of the translated DLLs (fmod, oodle, bink)
 
 static SmpLabel *smp_label(const char *name) {
     for (int i = 0; i < smp_nlabels; i++) if (!strcmp(smp_labels[i].name, name)) return &smp_labels[i];
@@ -349,15 +365,38 @@ static SmpLabel *smp_label(const char *name) {
     snprintf(l->name, sizeof l->name, "%s", name);
     return l;
 }
+static int smp_put(SmpSlot *slots, uint64_t nslots, int shift, uint64_t pc) {
+    uint64_t h = (pc * 0x9E3779B97F4A7C15ull) >> shift;
+    for (uint64_t i = 0; i < 64; i++) {
+        SmpSlot *e = &slots[(h + i) & (nslots - 1)];
+        if (e->pc == pc) { e->n++; return 1; }
+        if (!e->pc) { e->pc = pc; e->n = 1; return 1; }
+    }
+    return 0;
+}
 static void smp_add(SmpLabel *l, uint64_t pc) {
     l->samples++;
-    uint64_t h = (pc * 0x9E3779B97F4A7C15ull) >> 51;
-    for (uint64_t i = 0; i < 64; i++) {
-        SmpSlot *e = &l->slot[(h + i) & (SMP_SLOTS - 1)];
-        if (e->pc == pc) { e->n++; return; }
-        if (!e->pc) { e->pc = pc; e->n = 1; return; }
+    if (!smp_put(l->slot, SMP_SLOTS, 51, pc)) l->dropped++;
+}
+static int smp_in_game(uint64_t a) {
+    if (a >= smp_game_lo && a < smp_game_hi) return 1;
+    for (int i = 0; i < smp_nmod; i++) if (a >= smp_mod_lo[i] && a < smp_mod_hi[i]) return 1;
+    return 0;
+}
+// the first return address into translated code: the link register (a leaf, a system call stub) or one of the
+// return addresses of the frame chain (read with vm_read_overwrite: a stale frame pointer reads nothing, not a fault)
+static uint64_t smp_guest_caller(const arm_thread_state64_t *st) {
+    uint64_t lr = (uint64_t)arm_thread_state64_get_lr(*st);
+    if (smp_in_game(lr)) return lr;
+    uint64_t fp = (uint64_t)arm_thread_state64_get_fp(*st);
+    for (int k = 0; k < 10 && fp && !(fp & 7); k++) {
+        uint64_t rec[2]; vm_size_t got = 0;
+        if (vm_read_overwrite(mach_task_self(), (vm_address_t)fp, sizeof rec, (vm_address_t)rec, &got) || got != sizeof rec) break;
+        if (smp_in_game(rec[1])) return rec[1];
+        if (rec[0] <= fp) break;   // frames go up the stack
+        fp = rec[0];
     }
-    l->dropped++;
+    return 0;
 }
 static int smp_classify(uint64_t pc, Dl_info *di) {
     if (!dladdr((void *)(uintptr_t)pc, di) || !di->dli_fname) return SMP_OTHER;
@@ -381,11 +420,41 @@ typedef struct { uintptr_t addr; const char *name; uint64_t n; int cat; } SmpSym
 static int smp_sym_cmp(const void *a, const void *b) {
     const SmpSym *x = a, *y = b; return y->n > x->n ? 1 : y->n < x->n ? -1 : 0;
 }
+// cumulative counts per translated function (all threads, and the game's main thread), for Sekiro-profile.txt
+#define SMP_PROF 65536
+typedef struct { uintptr_t addr; const char *name; uint64_t all, main; } SmpProf;
+static SmpProf *smp_prof;
+static char smp_prof_path[PATH_MAX];
+static void smp_prof_add(uintptr_t a, const char *name, uint64_t n, int main) {
+    if (!smp_prof) return;
+    uint64_t h = ((uint64_t)a * 0x9E3779B97F4A7C15ull) >> 48;
+    for (uint64_t j = 0; j < 256; j++) {
+        SmpProf *e = &smp_prof[(h + j) & (SMP_PROF - 1)];
+        if (e->addr == a || !e->addr) { e->addr = a; e->name = name; e->all += n; if (main) e->main += n; return; }
+    }
+}
+static int smp_prof_cmp(const void *a, const void *b) {
+    const SmpProf *x = a, *y = b; return y->all > x->all ? 1 : y->all < x->all ? -1 : 0;
+}
+static void smp_prof_write(void) {
+    if (!smp_prof || !smp_prof_path[0]) return;
+    static SmpProf sorted[SMP_PROF];
+    memcpy(sorted, smp_prof, sizeof sorted);
+    qsort(sorted, SMP_PROF, sizeof *sorted, smp_prof_cmp);
+    char tmp[PATH_MAX + 8]; snprintf(tmp, sizeof tmp, "%s.tmp", smp_prof_path);
+    FILE *f = fopen(tmp, "w"); if (!f) return;
+    fprintf(f, "# samples (all threads, game main thread) per translated function, cumulative (SEKIRO_SAMPLE)\n");
+    for (int i = 0; i < SMP_PROF && sorted[i].all; i++)
+        fprintf(f, "%llu %llu %s\n", (unsigned long long)sorted[i].all, (unsigned long long)sorted[i].main, sorted[i].name ? sorted[i].name : "?");
+    fclose(f);
+    rename(tmp, smp_prof_path);
+}
 static void smp_dump(uint64_t ticks) {
-    static SmpSym syms[4096];
-    uint64_t total[SMP_NCAT] = {0};
+    static SmpSym syms[4096], cs[1024];
+    uint64_t total[SMP_NCAT] = {0}, total_blocked = 0;
     for (int li = 0; li < smp_nlabels; li++) {
         SmpLabel *l = &smp_labels[li];
+        int is_main = !strcmp(l->name, "game main");
         uint64_t cat[SMP_NCAT] = {0};
         memset(syms, 0, sizeof syms);
         for (int i = 0; i < SMP_SLOTS; i++) {
@@ -395,6 +464,7 @@ static void smp_dump(uint64_t ticks) {
             cat[k] += l->slot[i].n;
             if (k == SMP_KERNEL) continue;
             uintptr_t a = di.dli_saddr ? (uintptr_t)di.dli_saddr : (uintptr_t)l->slot[i].pc;
+            if (k == SMP_GAME || k == SMP_LIBS) smp_prof_add(a, di.dli_sname, l->slot[i].n, is_main);
             uint64_t h = ((uint64_t)a * 0x9E3779B97F4A7C15ull) >> 52;
             for (uint64_t j = 0; j < 64; j++) {
                 SmpSym *e = &syms[(h + j) & 4095];
@@ -404,11 +474,13 @@ static void smp_dump(uint64_t ticks) {
         }
         cat[SMP_OTHER] += l->dropped;
         for (int k = 0; k < SMP_NCAT; k++) total[k] += cat[k];
-        uint64_t busy = l->samples - cat[SMP_KERNEL];
+        total_blocked += l->blocked;
+        uint64_t running = l->samples - l->blocked, busy = running - cat[SMP_KERNEL];
         if (l->samples >= 200 && busy >= 50) {
             char line[2048];
-            int o = snprintf(line, sizeof line, "[sample] %s: %llu samples, kernel %.0f%% | busy:", l->name,
-                             (unsigned long long)l->samples, 100.0 * cat[SMP_KERNEL] / l->samples);
+            int o = snprintf(line, sizeof line, "[sample] %s: %llu samples, blocked %.0f%%, kernel %.0f%% | busy %.0f%%:", l->name,
+                             (unsigned long long)l->samples, 100.0 * l->blocked / l->samples, 100.0 * cat[SMP_KERNEL] / l->samples,
+                             100.0 * busy / l->samples);
             for (int k = 1; k < SMP_NCAT; k++)
                 if (cat[k] * 200 >= busy)
                     o += snprintf(line + o, sizeof line - (size_t)o, " %s %.0f%%", smp_cat_name[k], 100.0 * cat[k] / busy);
@@ -418,25 +490,70 @@ static void smp_dump(uint64_t ticks) {
                 o += snprintf(line + o, sizeof line - (size_t)o, " %s %.1f%%",
                               syms[i].name ? syms[i].name : "?", 100.0 * syms[i].n / busy);
             rt_log("%s\n", line);
+            // the translated functions behind the runtime/kernel/system time (share of all running samples)
+            if (l->ncaller + l->nnocaller >= 50) {
+                memset(cs, 0, sizeof cs);
+                for (int i = 0; i < SMP_CSLOTS; i++) {
+                    if (!l->caller[i].pc) continue;
+                    Dl_info di = {0}; dladdr((void *)(uintptr_t)l->caller[i].pc, &di);
+                    uintptr_t a = di.dli_saddr ? (uintptr_t)di.dli_saddr : (uintptr_t)l->caller[i].pc;
+                    uint64_t h = ((uint64_t)a * 0x9E3779B97F4A7C15ull) >> 54;
+                    for (uint64_t j = 0; j < 64; j++) {
+                        SmpSym *e = &cs[(h + j) & 1023];
+                        if (e->addr == a) { e->n += l->caller[i].n; break; }
+                        if (!e->addr) { e->addr = a; e->name = di.dli_sname; e->n = l->caller[i].n; break; }
+                    }
+                }
+                qsort(cs, 1024, sizeof *cs, smp_sym_cmp);
+                o = snprintf(line, sizeof line, "[sample] %s: outside translated code %.0f%% of running, from:", l->name,
+                             running ? 100.0 * (l->ncaller + l->nnocaller) / running : 0);
+                for (int i = 0; i < 10 && cs[i].n && o < 1900; i++)
+                    o += snprintf(line + o, sizeof line - (size_t)o, " %s %.1f%%", cs[i].name ? cs[i].name : "?", 100.0 * cs[i].n / running);
+                if (l->nnocaller) o += snprintf(line + o, sizeof line - (size_t)o, " (no translated caller %.1f%%)", 100.0 * l->nnocaller / running);
+                rt_log("%s\n", line);
+            }
         }
         memset(l->slot, 0, sizeof l->slot);
-        l->samples = l->dropped = 0;
+        memset(l->caller, 0, sizeof l->caller);
+        l->samples = l->blocked = l->dropped = l->ncaller = l->nnocaller = 0;
     }
     if (!ticks) return;
     char line[512];
     int o = snprintf(line, sizeof line, "[sample] cores over all sampled threads:");
-    for (int k = 1; k < SMP_NCAT; k++)
+    for (int k = 0; k < SMP_NCAT; k++)
         o += snprintf(line + o, sizeof line - (size_t)o, " %s %.2f", smp_cat_name[k], (double)total[k] / ticks);
-    rt_log("%s (kernel/blocked %.2f thread-equivalents)\n", line, (double)total[SMP_KERNEL] / ticks);
+    rt_log("%s (blocked %.2f thread-equivalents)\n", line, (double)total_blocked / ticks);
+    smp_prof_write();
 }
 static void *sample_thread(void *arg) {
     (void)arg;
     pthread_setname_np("sampler");
     pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
     smp_labels = calloc(SMP_LABELS, sizeof *smp_labels);
+    smp_prof = calloc(SMP_PROF, sizeof *smp_prof);
     smp_exe = _dyld_get_image_header(0);
     if (!smp_labels) return NULL;
-    rt_log("[sample] sampling the busy threads every 2 ms (SEKIRO_SAMPLE)\n");
+    smp_game_lo = UINT64_MAX;
+    for (int i = 0; i < ngfuncs; i++) {
+        uint64_t a = (uint64_t)(uintptr_t)gfuncs[i].fn;
+        if (a < smp_game_lo) smp_game_lo = a;
+        if (a > smp_game_hi) smp_game_hi = a;
+    }
+    smp_game_hi += 0x10000;   // (the last function's code)
+    static const char *const mods[] = { "fmodex64", "fmod_event64", "oo2core_6_win64", "bink2w64" };
+    for (int m = 0; m < 4; m++) {
+        const GModule *g = rt_find_module(mods[m]);
+        if (!g || !g->nfuncs || smp_nmod == 8) continue;
+        uint64_t lo = UINT64_MAX, hi = 0;
+        for (int i = 0; i < g->nfuncs; i++) { uint64_t a = (uint64_t)(uintptr_t)g->funcs[i].fn; if (a < lo) lo = a; if (a > hi) hi = a; }
+        smp_mod_lo[smp_nmod] = lo; smp_mod_hi[smp_nmod++] = hi + 0x10000;
+    }
+    @autoreleasepool {
+        NSString *d = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
+        if (d) snprintf(smp_prof_path, sizeof smp_prof_path, "%s/Sekiro-profile.txt", d.fileSystemRepresentation);
+    }
+    rt_log("[sample] sampling the busy threads every 2 ms (SEKIRO_SAMPLE); translated code 0x%llx-0x%llx\n",
+           (unsigned long long)smp_game_lo, (unsigned long long)smp_game_hi);
     mach_port_t self = mach_thread_self();
     thread_act_t tracked[64]; SmpLabel *label[64]; int nt = 0;
     uint64_t ticks = 0, last_list = 0, last_dump = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
@@ -465,9 +582,20 @@ static void *sample_thread(void *arg) {
             last_list = now;
         }
         for (int i = 0; i < nt; i++) {
+            thread_basic_info_data_t bi; mach_msg_type_number_t bc = THREAD_BASIC_INFO_COUNT;
+            if (thread_info(tracked[i], THREAD_BASIC_INFO, (thread_info_t)&bi, &bc) == KERN_SUCCESS && bi.run_state != TH_STATE_RUNNING) {
+                label[i]->samples++; label[i]->blocked++;
+                continue;
+            }
             arm_thread_state64_t st; mach_msg_type_number_t c = ARM_THREAD_STATE64_COUNT;
-            if (thread_get_state(tracked[i], ARM_THREAD_STATE64, (thread_state_t)&st, &c) == KERN_SUCCESS)
-                smp_add(label[i], (uint64_t)arm_thread_state64_get_pc(st));
+            if (thread_get_state(tracked[i], ARM_THREAD_STATE64, (thread_state_t)&st, &c) != KERN_SUCCESS) continue;
+            uint64_t pc = (uint64_t)arm_thread_state64_get_pc(st);
+            smp_add(label[i], pc);
+            if (!smp_in_game(pc)) {
+                uint64_t ra = smp_guest_caller(&st);
+                if (ra && smp_put(label[i]->caller, SMP_CSLOTS, 54, ra)) label[i]->ncaller++;
+                else label[i]->nnocaller++;
+            }
         }
         ticks++;
         if (now - last_dump >= 15000000000ull) { smp_dump(ticks); ticks = 0; last_dump = now; }
@@ -478,6 +606,7 @@ static void *sample_thread(void *arg) {
 
 static void start_game(void) {
     g_ui_main = pthread_mach_thread_np(pthread_self());   // (called on UIKit's main thread) for the [perf] lines
+    rt_ui_main_port = g_ui_main;
     const char *smp = getenv("SEKIRO_SAMPLE");
     if (smp && atoi(smp)) { pthread_t ps; pthread_create(&ps, NULL, sample_thread, NULL); pthread_detach(ps); }
     pthread_attr_t at;

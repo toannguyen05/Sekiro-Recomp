@@ -208,7 +208,8 @@ if stale "$OUT/steam.c" framework/runtime/steam.c "$0"; then
   grep -q offline_delay_ms "$OUT/steam.c" || die "steam.c: OFFLINE_DELAY_MS not found"
 fi
 # kernel32.c: GetEnvironmentVariable gives DXVK its DXVK_* settings (the runtime reports every variable unset)
-if stale "$OUT/kernel32.c" framework/runtime/kernel32.c ios/patches/framework/0004-environment-dxvk-settings.patch "$0"; then
+if stale "$OUT/kernel32.c" framework/runtime/kernel32.c ios/patches/framework/0004-environment-dxvk-settings.patch \
+    ios/patches/framework/0012-perf-counters-kernel32.patch "$0"; then
   tr -d '\r' < framework/runtime/kernel32.c > "$OUT/kernel32.c.tmp"
   tr -d '\r' < ios/patches/framework/0004-environment-dxvk-settings.patch | patch -s "$OUT/kernel32.c.tmp"
   # which cores the game's main thread runs on, counted at its QueryPerformanceCounter calls (several a frame) for
@@ -218,6 +219,8 @@ if stale "$OUT/kernel32.c" framework/runtime/kernel32.c ios/patches/framework/00
   # a thread named by the game (MSVC's thread-name exception) may join the frame work interval (rt_thread_named)
   sed -i 's|if (name \&\& (tid == 0xFFFFFFFFu \|\| tid == rt_thread_id())) pthread_setname_np(name);|if (name \&\& (tid == 0xFFFFFFFFu \|\| tid == rt_thread_id())) { void rt_thread_named(const char *); pthread_setname_np(name); rt_thread_named(name); }|' "$OUT/kernel32.c.tmp"
   grep -q "rt_thread_named(name)" "$OUT/kernel32.c.tmp" || die "kernel32.c: thread name exception not found"
+  # counters of the contended critical sections, Sleep and SwitchToThread ([sync] lines, ios/runtime/perf_ios.c)
+  tr -d '\r' < ios/patches/framework/0012-perf-counters-kernel32.patch | patch -s "$OUT/kernel32.c.tmp"
   mv "$OUT/kernel32.c.tmp" "$OUT/kernel32.c"
 fi
 # files.c: every failed CreateFile is logged with its Windows and host paths (a stall is often a missing file)
@@ -239,25 +242,30 @@ grep -q "rt_thread_named(s)" "$OUT/handles.c.tmp" || die "handles.c: SetThreadDe
 # the last slot handed out and wraps around.
 sed -i 's|^    for (int i = 1; i < NH; i++) if (!htab\[i\]) { htab\[i\] = o; o->handle = (uint64_t)i \* 4; pthread_mutex_unlock(&hmu); return (uint64_t)i \* 4; }$|    static int next = 1;\n    for (int k = 0; k < NH - 1; k++) { int i = 1 + (next - 1 + k) % (NH - 1); if (!htab[i]) { htab[i] = o; o->handle = (uint64_t)i * 4; next = i + 1; pthread_mutex_unlock(\&hmu); return (uint64_t)i * 4; } }|' "$OUT/handles.c.tmp"
 grep -q "static int next = 1;" "$OUT/handles.c.tmp" || die "handles.c: h_new's slot search not found"
+# counters of the handle mutex, the waits, wakes, SRW locks and condition variables ([sync] lines, perf_ios.c)
+tr -d '\r' < ios/patches/framework/0013-perf-counters-handles.patch | patch -s "$OUT/handles.c.tmp"
 # diagnostics: the objects threads poll, who made them, how often they were set ([sample] poll lines every 15 s)
 [ "$DIAG" = 1 ] && { tr -d '\r' < ios/patches/framework/0007-diagnose-polled-objects.patch | patch -s "$OUT/handles.c.tmp"; }
+# (0013) every acquisition of the handle mutex goes through hmu_lock, which counts the contended ones
+sed -i 's/pthread_mutex_lock(&hmu)/hmu_lock()/g' "$OUT/handles.c.tmp"
+grep -q "pthread_mutex_lock(&hmu)" "$OUT/handles.c.tmp" && die "handles.c: hmu_lock not applied"
 keep "$OUT/handles.c"
 
 # the app: iOS layer, the framework runtime (as the DOOM iOS target), the game's own sources
-APP_SRC=(ios/runtime/cocoa_ios.m ios/runtime/boot_ios.m ios/runtime/display_ios.c ios/runtime/vk_ios.c
+APP_SRC=(ios/runtime/cocoa_ios.m ios/runtime/boot_ios.m ios/runtime/display_ios.c ios/runtime/vk_ios.c ios/runtime/perf_ios.c
   $(printf 'framework/runtime/%s ' teb.c vulkan.c window.c bcrypt.c input.c xaudio2.c pdh.c \
     system.c dinput.c sockets.c wasapi.c fiber.c user32.c native.c spvfix.c xreverb.c winhttp.m gamepad.m gpucapture.m)
   "$OUT/rt.c" "$OUT/steam.c" "$OUT/handles.c" "$OUT/kernel32.c" "$OUT/files.c"
   src/game.c src/sekiro_win32.c src/sekiro_native.c src/sekiro_setjmp.c src/ucrt.c)
 APP_CFLAGS=(-O1 -g0 -w -include ios/runtime/ios_compat.h -DRT_RELAX_FP -DkAudioUnitSubType_DefaultOutput=kAudioUnitSubType_RemoteIO
-  -Iframework/runtime -Iframework/third_party/vulkan/include)
+  -Iios/runtime -Iframework/runtime -Iframework/third_party/vulkan/include)
 [ "$DXVK_NATIVE" = 1 ] && APP_CFLAGS+=(-DRT_DXVK_NATIVE)   # vk_ios.c: the hooks vulkan.c's thunks do for the translated DXVK
 if [ "$(cat "$OUT/.dxvk-native" 2>/dev/null)" != "$DXVK_NATIVE" ]; then
   rm -f "$OUT/app/vk_ios.o" "$OUT/Sekiro"
   printf '%s' "$DXVK_NATIVE" > "$OUT/.dxvk-native"
 fi
 say "compile the app"
-HDRS=(framework/runtime/*.h ios/runtime/ios_compat.h)
+HDRS=(framework/runtime/*.h ios/runtime/ios_compat.h ios/runtime/rt_perf.h)
 todo=()
 for s in "${APP_SRC[@]}"; do
   b="$(basename "${s%.*}")"
