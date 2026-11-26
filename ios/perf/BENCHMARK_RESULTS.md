@@ -16,7 +16,8 @@ Mọi phép đo dùng để quyết định thay đổi nào được giữ. Quy
 
 | Bản | Commit | Nội dung | Trạng thái |
 |---|---|---|---|
-| B0 | `db6866b` | baseline + đo đạc (`ios/build/Sekiro-B0-instrumented.ipa`) | **chưa đo trên iPad** |
+| B0 | `db6866b` | baseline + đo đạc (`ios/build/Sekiro-B0-instrumented.ipa`) | phiên khảo sát (dưới); chưa có phiên đo chuẩn |
+| B1 | `b7de0f4` | B0 + chờ không khóa (patch 0014), `SEKIRO_FASTWAIT`, `SEKIRO_AB` (`ios/build/Sekiro-B1-fastwait.ipa`) | **chưa đo trên iPad** |
 
 ## 3. Số liệu cũ (trước bản đo đạc, chỉ có `[fps]` và `[perf]`)
 
@@ -32,7 +33,24 @@ Trung bình sau khi load, iPad Pro M4:
 
 ## 4. Đo trên Mac (M1 Pro, micro-benchmark): ARM64_OPTIMIZATION.md §2
 
-## 5. Kết quả B0 và các thay đổi
+## 5. B0, phiên khảo sát (26/11, chơi tự do có HUD, có load/chuyển cảnh: không dùng để so A/B)
 
-Chưa có: cần phiên đo trên iPad (A/A bằng B0 ở 60 fps, một lần 40 fps, một phiên profile). Bảng sẽ được điền
-bằng đầu ra của `analyze_log.py --md`.
+`analyze_log.py ios/build/deploy/log-B0-survey-1824.log --from 190` (3.138 khung hình):
+
+| | |
+|---|---|
+| fps TB / p50 / p95 / p99 | 39,9 / 17,1 ms / 25,2 ms / 34,3 ms (có cảnh load trong cửa sổ) |
+| CPU ms mỗi khung hình | GXWorker 21,5 · main 11,7 · metal/system 7,9 · dxvk-cs 7,2 · game-other 6,8 · FD4JobWorker 6,6 · EzWorkPool 2,5 · dxvk-other 1,6 · GXRenderThread 1,1 · tổng 67,3 |
+| Lệnh / chu kỳ mỗi khung hình, IPC | 150–260 M / 87–176 M, 1,4–1,7 (các cửa sổ chơi) |
+| Năng lượng CPU | 17–32 mJ mỗi khung hình, 1,0–1,4 W (các cửa sổ chơi); trường P/E có số trên iOS |
+| Phần trên nhân P | 33% thời gian CPU, 45% số lệnh; có cửa sổ chỉ 6–9% (việc bị dồn xuống nhân E) |
+| Probe CPU (xung) | 5,79 ms TB (3,93 ms lúc khởi động): xung bị hạ |
+| Đồng bộ | THREADING_OPTIMIZATION.md §4 |
+
+Ghi chú: CPU của luồng chính và dxvk-cs được tính vào QoS "DEF" trong `[power]` (có thể do `SEKIRO_RT=1`, chính sách
+time-constraint; chưa kiểm chứng).
+
+## 6. Phiên đo tiếp theo
+
+B1 + `bench60-ab.env`: 4 lần chạy liên tiếp (A B A B) tại cùng một tượng Phật, mỗi lần 3 phút không chạm, nguội
+giữa các lần; so `SEKIRO_FASTWAIT=1` với `=0`. Thêm một phiên `profile60.env` để có `Sekiro-profile.txt`.

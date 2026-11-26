@@ -57,12 +57,20 @@ cho luồng chính.
 | `[tso]` | chi phí thứ tự bộ nhớ x86 trên nhân P và E của chính thiết bị |
 | `[sample]` (phiên profile riêng) | hàm nóng theo luồng, mẫu chạy/bị chặn, hàm game nào gọi vào runtime; `Sekiro-profile.txt` |
 
+## 4b. Số liệu đầu tiên của B0 trên iPad (phiên khảo sát 26/11)
+
+CPU mỗi khung hình khi chơi: **GXWorker 21,5 ms**, main 11,7, metal/system 7,9, dxvk-cs 7,2, game-other 6,8,
+FD4JobWorker 6,6 (BENCHMARK_RESULTS.md §5). Đồng bộ: 230.000–540.000 lần chờ mỗi giây, ~95% xong ngay nhưng đều
+qua mutex toàn cục; 64.000–165.000 lần critical section tranh chấp mỗi giây (THREADING_OPTIMIZATION.md §4).
+Đây là lý do của thay đổi đầu tiên (patch 0014).
+
 ## 5. Giả thuyết, xếp theo khả năng có tác động
 
 | # | Giả thuyết | Bằng chứng hiện có | Cách xác nhận |
 |---|---|---|---|
 | 1 | Thứ tự bộ nhớ TSO (LDAPR trên mỗi load) làm code đã dịch chậm đáng kể | Micro-benchmark M1 Pro: 3,5× trên vòng cập nhật struct trong L1 (ARM64_OPTIMIZATION.md); 66% điểm load là load có thứ tự | `[tso]` trên M4; A/B một thay đổi nới có chọn lọc |
-| 2 | GXWorker tốn chi phí cố định do đánh thức/chờ | Tỉ lệ 0,82 so với 0,67 của fps | `[sync]` nhóm GXWorker: số wait/wake, poll thất bại mỗi khung hình |
+| 2 | GXWorker tốn chi phí cố định do đánh thức/chờ | Tỉ lệ 0,82 so với 0,67 của fps; B0: 117–131 lần chờ mỗi khung hình, nhưng FD4JobWorker mới là nhóm chờ nhiều nhất (3.500–10.800) | profile `[sample]` của GXWorker |
+| 2b | Chi phí đồng bộ của runtime (mutex `hmu` cho mọi lần chờ, critical section tranh chấp, `Sleep(0)`) | B0: các số ở §4b | A/B patch 0014; rồi spin của critical section |
 | 3 | Luồng chính chờ việc chạy trên nhân E (priority inversion do `SEKIRO_LOW_QOS`) | Chưa có | `[sync]` main: thời gian bị chặn mỗi khung hình theo loại chờ |
 | 4 | Bố cục code (145 MB `__TEXT`) gây miss I-cache/iTLB | Chưa có | A/B với order file từ `Sekiro-profile.txt`, hoặc PGO |
 | 5 | Driver GPU (KosmicKrisp/Metal) tốn CPU mỗi lần submit | dxvk-cs 24%, luồng Metal ~21% | `[cpu]` nhóm metal/system + số commit/encoder của MESA_KK_STATS |

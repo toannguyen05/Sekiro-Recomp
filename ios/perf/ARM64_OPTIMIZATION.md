@@ -31,6 +31,17 @@ Vòng cập nhật struct (4 load + 2 store mỗi phần tử 32 byte, kiểu c�
 - **LDAPR không làm mất chồng cache miss**: 4 miss độc lập mỗi bước mất 151 ns với LDAPR, 150 ns với LDR.
 - Độ trễ một load (pointer chase trong L1): 1,61 ns cho cả LDAPR và LDR.
 
+**Trên iPad Pro M4** (dòng `[tso]` của B0, một lần lúc khởi động, cùng vòng lặp, ns mỗi phần tử):
+
+| | Như `cpu.h` | Chỉ load acquire | Relaxed |
+|---|---|---|---|
+| Nhân P (cpu 7) | 1,24 | 0,97 | 0,39 |
+| Nhân E (cpu 2) | 1,28 | 1,32 | 1,28 |
+
+Trên nhân P, thứ tự x86 làm vòng lặp này chậm 3,2×; trên nhân E không tốn thêm. Đây là giới hạn trên của một phép
+thử tổng hợp, không phải tốc độ của game: nó chỉ áp cho code đã dịch chạy trên nhân P (chủ yếu luồng chính;
+dxvk-cs là code native, các worker ở nhân E). Không suy ra mức tăng fps nào từ đây.
+
 ## 3. Đếm tĩnh trong `gen/` (số điểm truy cập, không phải tần suất lúc chạy)
 
 | | Load | Store |

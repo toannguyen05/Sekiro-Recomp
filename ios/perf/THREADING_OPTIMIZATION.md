@@ -39,7 +39,45 @@ luồng chính bị chặn mỗi khung hình theo loại chờ**: đây là số
 Kiểm tra: `framework/tests/wait_stress.c` với `handles.c` đã vá 0013 (4 producer, 8 consumer, 800.000 release):
 3 lần chạy đều **OK** (semaphore nhận đủ, event không đánh thức thừa).
 
-## 4. Các thay đổi, chỉ làm khi `[sync]` cho thấy cần
+## 4. Đo trên iPad (B0, phiên khảo sát 26/11, chơi tự do, có bật HUD)
+
+Log: `ios/build/deploy/log-B0-survey-1824.log` (không phải phiên đo chuẩn: dùng để biết cái gì lớn).
+
+| Mỗi giây (đoạn chơi) | Giá trị |
+|---|---|
+| `WaitForSingleObject`/`WaitForMultipleObjects` | **230.000–540.000**, ~95% xong ngay (đối tượng đã báo hiệu) |
+| `hmu` bị tranh chấp | 3.300–4.700 lần, ~51–70 ms chờ |
+| Critical section gặp khóa đang giữ | 64.000–165.000 (85–90% lấy được khi spin), 10.000–21.000 lần ngủ (63–94 ms) |
+| `Sleep(0)` | 7.000–22.000 (phần lớn từ luồng chính: 146–408 mỗi khung hình) |
+| SetEvent / ReleaseSemaphore | 11.000–44.000 / 5.000–6.000 |
+
+Theo nhóm, mỗi khung hình: **FD4JobWorker 3.500–10.800 lần chờ** và 1.000–3.200 lần vào critical section bị tranh
+chấp; luồng chính 430–510 lần chờ, 140–310 lần tranh chấp, bị chặn 1,2–2,0 ms (chờ) + 0,15–0,41 ms (critical section).
+
+## 5. Đã làm: chờ không khóa trên đối tượng đã báo hiệu (patch 0014, commit `4686f88`)
+
+- `WaitForSingleObject` trên một event hoặc semaphore đã báo hiệu trả về ngay, không lấy `hmu`. Event manual-reset
+  chỉ đọc; event auto-reset và semaphore lấy bằng compare-and-swap.
+- Dưới `hmu`, việc lấy cũng là CAS (có thể thất bại: người chờ kiểm tra lại); wait-all không lấy được hết thì trả
+  lại; `ReleaseSemaphore` cộng bằng CAS. `hmu_lock` kết thúc bằng release fence, để dữ liệu ghi trước khi đặt event
+  (kết quả I/O overlapped, kết quả job) có thứ tự trước trạng thái mà đường nhanh đọc.
+- Tắt bằng `SEKIRO_FASTWAIT=0` (cùng binary). `bench60-ab.env` tự luân phiên bật/tắt giữa các lần mở app.
+
+Kiểm tra trên Mac (M1 Pro): `wait_stress.c` OK 5/5; stress mới (wait-all đua với các lần chờ không khóa trên
+{semaphore, event auto-reset}; 200.000 lần chuyển dữ liệu qua event manual-reset): OK, không thấy dữ liệu cũ, khi
+bật và khi tắt.
+
+| Một lần chờ xong ngay | 1 luồng | 4 luồng | 8 luồng |
+|---|---|---|---|
+| Event manual-reset, đường nhanh | 22 ns | 21 ns | 28 ns |
+| Event manual-reset, cũ (qua `hmu`) | 188 ns | 945 ns | 1.510 ns |
+| Chờ + đặt lại event auto-reset / semaphore, đường nhanh | (nhiễu) | ~600 ns | ~960–1.020 ns |
+| Như trên, cũ | (nhiễu) | ~1.250 ns | ~1.750–1.880 ns |
+
+(Với 1 luồng, số dao động 290–1.470 ns giữa các lần đo ở mọi bản, do luồng phụ liên tục SetEvent trên `hmu`; fence
+không đổi gì đo được.) **Trên iPad: chưa đo** (BENCHMARK_RESULTS.md).
+
+## 6. Các thay đổi tiếp theo, chỉ làm khi `[sync]` cho thấy cần
 
 | Thay đổi | Điều kiện kích hoạt | Rủi ro phải kiểm |
 |---|---|---|
