@@ -131,3 +131,24 @@ Profile (lượt 7, `[sample]`): CPU **trong kernel** (syscall) 1,3–2,6 nhân,
 45% thời gian chạy ngoài code dịch: 24% từ `DLSemaphore::Wait` (`F_141b13dd0`; mọi GXWorker chờ một semaphore chung trong
 `F_14038c880`), 13,7% trong `DxvkSharedAllocationCache::freeAllocation` (mutex chung của DXVK). FD4JobWorker: `rt_cs_enter`
 15,2% (quay chờ critical section). → thay đổi tiếp theo: patch 0018 (chờ futex), A/B ở phiên sau (`bench60-futex-ab.env`, B4).
+
+## 10. A/B futex (patch 0018, B4, 26/11, `futex*.log`)
+
+Lần mở 2 (tắt) gặp lỗi giữ vùng nhớ guest lúc khởi động ("the guest address range 0x140000000 was not available": lỗi
+thỉnh thoảng có từ trước, không liên quan B4); còn 3 lượt bật (1, 3, 5), 1 lượt tắt (4). Sau khi bị hạ công suất:
+
+| | 1 bật | 3 bật | 5 bật | 4 tắt |
+|---|---|---|---|---|
+| trần công suất CPU | 1,01 W | 0,98 W | 0,83 W | 0,79 W |
+| fps | 52,1 | 47,0 | 42,8 | 41,5 |
+| mJ/khung hình | 19,4 | 20,9 | 19,4 | 19,1 |
+| lệnh M/khung hình | 216 | 254 | 262 | 267 |
+| CPU ms/khung hình (main / GXWorker / tổng) | 14,0 / 15,9 / 70,6 | 16,0 / 29,5 / 87,8 | 19,2 / 29,7 / 92,9 | 19,7 / 30,3 / 94,2 |
+
+**Không kết luận được**: trần công suất giảm dần trong phiên (1,01 → 0,79 W, dù có nghỉ giữa các lượt) và fps theo
+trần; năng lượng mỗi khung hình như nhau, số lệnh −2…5% khi bật (trong dao động). 0018 để tắt mặc định.
+
+Quan hệ rút ra từ mọi phiên: **fps bền ≈ trần công suất CPU / năng lượng CPU mỗi khung hình** (0,98 W / 20,9 mJ ≈ 47 fps).
+Với trần 0,8–1,0 W, 60 fps cần ≤ 13–16 mJ mỗi khung hình (đang 19–21 mJ): giảm 25–35% năng lượng CPU mỗi khung hình.
+Mọi thay đổi ở mức đồng bộ/lập lịch (0014, 0016, 0018, `RT_NCPU`) đã thử chỉ đổi vài %. Còn lại: giảm lệnh mỗi khung
+hình (PGO, code generator) và việc của GXWorker/dxvk-cs.
