@@ -106,3 +106,28 @@ nên kéo log sau lượt 4):
 | 7 | `SEKIRO_SAMPLE=1` | profile: hàm nóng của GXWorker và luồng chính, `[hot]` |
 
 Sau đó: lượt huấn luyện PGO, rồi A/B PGO và B3; cuối cùng một lượt dài (30 phút) với cấu hình tốt nhất, đo ở 5/10/20/30 phút.
+
+## 9. Phiên lập lịch (26/11, B2, `sched*.log`, `python3 ios/tools/bench/phases.py`)
+
+Lượt 2 (`SEKIRO_YIELD_NAP=1` riêng) mất log (app chỉ giữ 5); lượt 6 (`SEKIRO_WORKGROUP=1`) **crash lúc khởi động**:
+`AudioWorkIntervalCreate` bị truyền một `OSStatus*` vào chỗ `os_workgroup_attr_t` (sửa ở `03f4c73`, chưa đo lại).
+Giai đoạn trên nhân P (30–60 s đầu trong game):
+
+| | 1 gốc (RT=1) | 3 `RT_NCPU=6` | 4 `RT_NCPU=6` + `YIELD_NAP` | 5 `RT=0` |
+|---|---|---|---|---|
+| fps | 57,6 | 55,5 | 54,3 | **48,3** |
+| CPU ms/khung hình | 50,1 | 48,0 | 49,0 | 50,8 |
+| mJ/khung hình | 74,1 | 73,0 | 71,8 | 72,6 |
+| CPU W | 4,28 | 4,09 | **3,85** | 3,51 |
+| `Sleep(0)`/s | 43.773 | 37.458 | **5.723** | 28.326 |
+| Tranh chấp CS/s | 113.006 | **85.825** | 100.041 | 89.798 |
+| Hạ xuống ~0,9 W sau | ~60 s | ~40 s | ~40 s | ~60 s |
+
+Kết luận: không cấu hình lập lịch nào tránh được giới hạn ~0,9 W (mọi lượt bị hạ sau 30–60 s); **real-time phải giữ**
+(tắt: 48 fps ngay trên nhân P); `YIELD_NAP` làm đúng việc (−87% `Sleep(0)`, −10% công suất) nhưng fps hơi thấp hơn;
+`RT_NCPU=6` −24% tranh chấp, CPU chỉ −4%. Các lượt kết thúc 0–20 s sau khi bị hạ: chưa đủ số liệu giai đoạn nhân E.
+
+Profile (lượt 7, `[sample]`): CPU **trong kernel** (syscall) 1,3–2,6 nhân, ngang code game (1,8–2,6). GXWorker: bận 25%,
+45% thời gian chạy ngoài code dịch: 24% từ `DLSemaphore::Wait` (`F_141b13dd0`; mọi GXWorker chờ một semaphore chung trong
+`F_14038c880`), 13,7% trong `DxvkSharedAllocationCache::freeAllocation` (mutex chung của DXVK). FD4JobWorker: `rt_cs_enter`
+15,2% (quay chờ critical section). → thay đổi tiếp theo: patch 0018 (chờ futex), A/B ở phiên sau (`bench60-futex-ab.env`, B4).
