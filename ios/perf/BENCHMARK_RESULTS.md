@@ -17,7 +17,7 @@ Mọi phép đo dùng để quyết định thay đổi nào được giữ. Quy
 | Bản | Commit | Nội dung | Trạng thái |
 |---|---|---|---|
 | B0 | `db6866b` | baseline + đo đạc (`ios/build/Sekiro-B0-instrumented.ipa`) | phiên khảo sát (dưới); chưa có phiên đo chuẩn |
-| B1 | `b7de0f4` | B0 + chờ không khóa (patch 0014), `SEKIRO_FASTWAIT`, `SEKIRO_AB` (`ios/build/Sekiro-B1-fastwait.ipa`) | **chưa đo trên iPad** |
+| B1 | `b7de0f4` | B0 + chờ không khóa (patch 0014), `SEKIRO_FASTWAIT`, `SEKIRO_AB` (`ios/build/Sekiro-B1-fastwait.ipa`) | **A/B xong 26/11: giữ (§7)** |
 
 ## 3. Số liệu cũ (trước bản đo đạc, chỉ có `[fps]` và `[perf]`)
 
@@ -54,3 +54,30 @@ time-constraint; chưa kiểm chứng).
 
 B1 + `bench60-ab.env`: 4 lần chạy liên tiếp (A B A B) tại cùng một tượng Phật, mỗi lần 3 phút không chạm, nguội
 giữa các lần; so `SEKIRO_FASTWAIT=1` với `=0`. Thêm một phiên `profile60.env` để có `Sekiro-profile.txt`.
+
+## 7. A/B patch 0014 trên iPad (26/11, B1 + `bench60-ab.env`)
+
+4 lượt liên tiếp, cùng tượng Phật, đứng yên, không HUD, rút sạc: lượt 1 và 3 `SEKIRO_FASTWAIT=1`, lượt 2 và 4 `=0`.
+So 80 s đầu của cảnh đứng yên (bắt đầu: cửa sổ đầu tiên có tổng CPU > 80 ms/khung hình; logs
+`ios/build/deploy/ab1-on.log` … `ab4-off.log`). Xung như nhau ở cả 4 lượt (probe 5,58–5,61 ms), thermal 0.
+
+| | 1 bật | 2 tắt | 3 bật | 4 tắt | bật vs tắt |
+|---|---|---|---|---|---|
+| fps | 48,15 | 46,04 | 47,80 | 46,20 | **+4,0%** |
+| p50 / p99 ms | 20,6 / 26,7 | 21,7 / 28,7 | 20,7 / 29,0 | 21,5 / 28,4 | −4,4% / −2,5% |
+| 1% low fps | 34,8 | 29,8 | 29,6 | 32,0 | +4,1% (nhiễu) |
+| CPU main / GXWorker / FD4JobWorker / dxvk-cs ms/khung hình | 17,0 / 28,3 / 8,7 / 11,0 | 16,9 / 29,3 / 8,7 / 10,8 | 16,4 / 28,7 / 10,0 / 10,6 | 17,0 / 28,9 / 7,5 / 11,0 | |
+| CPU tổng ms/khung hình | 87,7 | 88,5 | 87,7 | 87,4 | −0,3% |
+| Lệnh M / năng lượng mJ mỗi khung hình | 252 / 20,0 | 264 / 22,2 | 258 / 21,4 | 259 / 21,1 | −2,6% / −4,4% |
+| `hmu` tranh chấp /s (ms chờ /s) | 1.811 (33) | 5.361 (88) | 1.862 (39) | 4.453 (73) | **−63%** (−55%) |
+| Lần chờ /s (không khóa) | 516k (503k) | 465k | 596k (582k) | 392k | |
+| Critical section tranh chấp /s | 393k | 240k | 485k | 171k | **+114%** |
+| Luồng chính bị chặn chờ ms/khung hình | 2,35 | 3,46 | 2,91 | 2,91 | −17% |
+
+Kết luận: **giữ** (mặc định bật). Cả hai lượt bật nhanh hơn cả hai lượt tắt; chênh lệch (1,9 fps) lớn hơn độ lệch
+giữa hai lượt cùng chế độ (0,2–0,35 fps). Tác dụng phụ: tranh chấp chuyển sang critical section của game (gấp đôi):
+mục tiêu tiếp theo.
+
+Quan sát quan trọng: trong cảnh này **luồng chính là nút cổ chai (~17 ms/khung hình) và iOS chuyển nó qua lại giữa
+nhân P và E** (phần thời gian trên nhân P của nó theo từng cửa sổ 5 s: 0–100%, giảm dần; cả luồng probe ở QoS
+user-interactive cũng chạy trên nhân E), dù thermal 0, không tiết kiệm pin. Chỉ 4–8% tổng CPU nằm trên nhân P.
