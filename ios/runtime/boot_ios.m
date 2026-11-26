@@ -159,9 +159,10 @@ static void frame_workgroup_init(void) {
     if (!e || !atoi(e)) return;
     if (!rt) { rt_log("[perf] frame work interval: needs SEKIRO_RT=1 (only real-time threads may join)\n"); return; }
     rt_log("[perf] creating the frame work interval\n");
-    OSStatus st = 0;
-    g_wg = AudioWorkIntervalCreate("Sekiro frame", OS_CLOCK_MACH_ABSOLUTE_TIME, &st);
-    if (!g_wg) { rt_log("[perf] frame work interval: AudioWorkIntervalCreate failed (%d)\n", (int)st); return; }
+    // (the third argument is an os_workgroup_attr_t, NULL for the defaults: an OSStatus pointer passed there made
+    // AudioToolbox throw, "libc++abi: terminating", at the first launch with SEKIRO_WORKGROUP=1)
+    g_wg = AudioWorkIntervalCreate("Sekiro frame", OS_CLOCK_MACH_ABSOLUTE_TIME, NULL);
+    if (!g_wg) { rt_log("[perf] frame work interval: AudioWorkIntervalCreate failed\n"); return; }
     wg_join_self("game main");
 }
 
