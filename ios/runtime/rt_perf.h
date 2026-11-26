@@ -26,6 +26,7 @@ typedef struct RtPerfT {
     // waits satisfied by h_wait's lock-free fast path (0014), a part of wait_immediate
     uint64_t wait_fast;
     int group;   // RTP_*: from the thread's name (rt_perf_name)
+    uint32_t gtid, hot_tick, hot_tick_wait, hot_tick_sleep;   // guest thread id ([hot] owner lookup), rt_hot_* sampling
 } RtPerfT;
 
 extern __thread RtPerfT *rt_perf_t;
@@ -37,3 +38,9 @@ void rt_perf_name(const char *name);   // the calling thread's name (its group)
 // perf_ios.c
 void rt_frame_presented(void);   // vk_ios.c, at each present
 void rt_perf_report(void);       // the perf thread, every 5 s
+// [hot] lines (patch 0015): where contention comes from. A contended EnterCriticalSection (lock, the guest return
+// address, the owner's guest thread id), a wait (the guest return address, the object: 0 manual-reset event, 1
+// auto-reset event, 2 semaphore, 3 other) and a Sleep(0), sampled 1 in 16 / 64 / 4 per thread.
+void rt_hot_cs(uint64_t lock, uint64_t ret, uint32_t self_tid, uint32_t owner_tid);
+void rt_hot_wait(uint64_t ret, int kind);
+void rt_hot_sleep0(uint64_t ret);

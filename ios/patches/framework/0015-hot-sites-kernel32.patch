@@ -1,0 +1,29 @@
+Where contention comes from ([hot] lines, perf_ios.c): the lock, guest caller and owner of each contended
+EnterCriticalSection, and the guest caller of the main thread's Sleep(0). Applied by build-ipa.sh after 0012.
+--- a/runtime/kernel32.c
++++ b/runtime/kernel32.c
+@@ -104,8 +104,8 @@
+     if (!ms) pf->sleep0++;
+     else { pf->sleepn++; if (ms != 0xFFFFFFFFu) pf->sleepn_ns += (uint64_t)ms * 1000000u; }
+ }
+-void I_kernel32_dll_Sleep(CPU *c) { uint32_t ms = (uint32_t)A0; long_sleep_note(c, ms); count_sleep(ms); if (ms) sleep_ms(ms); else sched_yield(); }
+-void I_kernel32_dll_SleepEx(CPU *c) { uint32_t ms = (uint32_t)A0; long_sleep_note(c, ms); count_sleep(ms); if (ms) sleep_ms(ms); else sched_yield(); RET(0); }
++void I_kernel32_dll_Sleep(CPU *c) { uint32_t ms = (uint32_t)A0; long_sleep_note(c, ms); count_sleep(ms); if (!ms) rt_hot_sleep0(rds64(c->rsp)); if (ms) sleep_ms(ms); else sched_yield(); }
++void I_kernel32_dll_SleepEx(CPU *c) { uint32_t ms = (uint32_t)A0; long_sleep_note(c, ms); count_sleep(ms); if (!ms) rt_hot_sleep0(rds64(c->rsp)); if (ms) sleep_ms(ms); else sched_yield(); RET(0); }
+ // The engine waits for frame/job completion in `while (flag) SwitchToThread();` loops. Yielding in a tight
+ // loop keeps a core busy (and on Apple Silicon competes with the job workers for performance cores), so once a
+ // thread has yielded many times in a row within microseconds it naps briefly instead: at most ~20 us of extra
+@@ -351,7 +351,12 @@
+     _Atomic uint32_t *w = (_Atomic uint32_t *)P32(cs + 8);
+     if (atomic_load_explicit((_Atomic uint64_t *)P64(cs + 16), memory_order_relaxed) == me) { (*P32(cs + 12))++; return; }
+     uint32_t z = 0;
+-    if (!atomic_compare_exchange_strong_explicit(w, &z, 1, memory_order_acquire, memory_order_relaxed)) cs_wait(w);
++    if (!atomic_compare_exchange_strong_explicit(w, &z, 1, memory_order_acquire, memory_order_relaxed)) {
++        // (0015) where the contention comes from: the lock, the guest caller (the return address on the guest stack)
++        // and the thread holding it ([hot] lines, perf_ios.c; sampled there)
++        rt_hot_cs(cs, rds64(c->rsp), me, (uint32_t)atomic_load_explicit((_Atomic uint64_t *)P64(cs + 16), memory_order_relaxed));
++        cs_wait(w);
++    }
+     atomic_store_explicit((_Atomic uint64_t *)P64(cs + 16), me, memory_order_relaxed);
+     *P32(cs + 12) = 1;
+ }

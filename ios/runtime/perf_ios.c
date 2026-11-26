@@ -292,8 +292,96 @@ static void tso_probe(void) {
            cpu[0], ns[0][0], ns[0][1], ns[0][2], cpu[1], ns[1][0], ns[1][1], ns[1][2]);
 }
 
+// ---------------- where contention comes from ([hot] lines, every 15 s) ----------------
+// Sampled call sites (framework patch 0015): contended critical sections by (lock, guest return address) with the
+// group of the thread holding the lock, waits and the main thread's Sleep(0) by guest return address. The guest
+// addresses are those of the original executable (look them up there: REA/Ghidra), with the translated function
+// that contains them.
+#define HOT_SLOTS 4096
+typedef struct { _Atomic uint64_t key, a, b, n; _Atomic uint64_t g[RTP_NGROUPS]; } HotSlot;
+static HotSlot hot_cs[HOT_SLOTS], hot_wait[HOT_SLOTS], hot_sleep[HOT_SLOTS];
+static _Atomic uint8_t tid_group[16384];   // guest thread id / 4 -> RTP_* + 1 (0 unknown)
+static void hot_add(HotSlot *t, uint64_t a, uint64_t b, int g) {
+    uint64_t key = (a * 0x9E3779B97F4A7C15ull) ^ (b + 0x632BE59BD9B4E019ull) ^ (b << 21);
+    if (!key) key = 1;
+    for (uint64_t i = 0, h = key >> 52; i < 32; i++) {
+        HotSlot *s = &t[(h + i) & (HOT_SLOTS - 1)];
+        uint64_t k = atomic_load_explicit(&s->key, memory_order_relaxed);
+        if (!k) {
+            uint64_t z = 0;
+            if (atomic_compare_exchange_strong(&s->key, &z, key)) { atomic_store(&s->a, a); atomic_store(&s->b, b); k = key; }
+            else k = z;
+        }
+        if (k == key) {
+            atomic_fetch_add_explicit(&s->n, 1, memory_order_relaxed);
+            if (g >= 0 && g < RTP_NGROUPS) atomic_fetch_add_explicit(&s->g[g], 1, memory_order_relaxed);
+            return;
+        }
+    }
+}
+void rt_hot_cs(uint64_t lock, uint64_t ret, uint32_t self, uint32_t owner) {
+    RtPerfT *pf = rt_perf_tls();
+    if (pf->gtid != self) pf->gtid = self;
+    atomic_store_explicit(&tid_group[(self / 4) & 16383], (uint8_t)(pf->group + 1), memory_order_relaxed);
+    if (++pf->hot_tick & 15) return;
+    int og = atomic_load_explicit(&tid_group[(owner / 4) & 16383], memory_order_relaxed);
+    hot_add(hot_cs, lock, ret, og ? og - 1 : RTP_OTHER);
+}
+void rt_hot_wait(uint64_t ret, int kind) { hot_add(hot_wait, ret, 0, kind); }
+void rt_hot_sleep0(uint64_t ret) { RtPerfT *pf = rt_perf_tls(); if (pf->group == RTP_MAIN && !(++pf->hot_tick_sleep & 3)) hot_add(hot_sleep, ret, 0, -1); }
+// the translated function containing a guest address (gfuncs is sorted by address), as "F_<addr>+0x<off>"
+static void guest_fn(uint64_t a, char *out, size_t n) {
+    int lo = 0, hi = ngfuncs - 1, k = -1;
+    while (lo <= hi) { int m = (lo + hi) / 2; if (gfuncs[m].addr <= a) { k = m; lo = m + 1; } else hi = m - 1; }
+    if (k < 0) snprintf(out, n, "?");
+    else snprintf(out, n, "F_%llx+0x%llx", (unsigned long long)gfuncs[k].addr, (unsigned long long)(a - gfuncs[k].addr));
+}
+typedef struct { uint64_t a, b, n, g[RTP_NGROUPS]; } HotRow;
+static int hot_cmp(const void *x, const void *y) { const HotRow *p = x, *q = y; return q->n > p->n ? 1 : q->n < p->n ? -1 : 0; }
+static int hot_take(HotSlot *t, HotRow *rows) {
+    int m = 0;
+    for (int i = 0; i < HOT_SLOTS; i++) {
+        uint64_t n = atomic_exchange_explicit(&t[i].n, 0, memory_order_relaxed);
+        HotRow r = { atomic_load(&t[i].a), atomic_load(&t[i].b), n, {0} };
+        for (int g = 0; g < RTP_NGROUPS; g++) r.g[g] = atomic_exchange_explicit(&t[i].g[g], 0, memory_order_relaxed);
+        if (n) rows[m++] = r;
+    }
+    qsort(rows, (size_t)m, sizeof *rows, hot_cmp);
+    return m;
+}
+static void hot_report(double secs) {
+    static HotRow rows[HOT_SLOTS];
+    static const char *const kinds[4] = { "manual-reset event", "auto-reset event", "semaphore", "other" };
+    char fn[64], line[1600];
+    int m = hot_take(hot_cs, rows), o = snprintf(line, sizeof line, "[hot] t=%.1f contended critical sections /s (lock @ guest caller, held by):", tnow());
+    for (int i = 0; i < m && i < 10 && o < 1450; i++) {
+        guest_fn(rows[i].b, fn, sizeof fn);
+        o += snprintf(line + o, sizeof line - (size_t)o, " | %llx @ %llx (%s) %.0f", (unsigned long long)rows[i].a,
+                      (unsigned long long)rows[i].b, fn, 16.0 * rows[i].n / secs);
+        uint64_t best = 0; int bg = -1; for (int g = 0; g < RTP_NGROUPS; g++) if (rows[i].g[g] > best) { best = rows[i].g[g]; bg = g; }
+        if (bg >= 0) o += snprintf(line + o, sizeof line - (size_t)o, " by %s %.0f%%", group_name[bg], 100.0 * best / rows[i].n);
+    }
+    rt_log("%s\n", line);
+    m = hot_take(hot_wait, rows); o = snprintf(line, sizeof line, "[hot] t=%.1f waits /s (guest caller, objects):", tnow());
+    for (int i = 0; i < m && i < 10 && o < 1450; i++) {
+        guest_fn(rows[i].a, fn, sizeof fn);
+        uint64_t best = 0; int bk = 3; for (int g = 0; g < 4; g++) if (rows[i].g[g] > best) { best = rows[i].g[g]; bk = g; }
+        o += snprintf(line + o, sizeof line - (size_t)o, " | %llx (%s) %.0f %s", (unsigned long long)rows[i].a, fn,
+                      64.0 * rows[i].n / secs, kinds[bk]);
+    }
+    rt_log("%s\n", line);
+    m = hot_take(hot_sleep, rows); o = snprintf(line, sizeof line, "[hot] t=%.1f main thread Sleep(0) /s (guest caller):", tnow());
+    for (int i = 0; i < m && i < 8 && o < 1450; i++) {
+        guest_fn(rows[i].a, fn, sizeof fn);
+        o += snprintf(line + o, sizeof line - (size_t)o, " | %llx (%s) %.0f", (unsigned long long)rows[i].a, fn, 4.0 * rows[i].n / secs);
+    }
+    rt_log("%s\n", line);
+}
+
 static uint64_t rp_frames, rp_ns;
 void rt_perf_report(void) {
+    static int reports; static uint64_t hot_ns;
+    if (++reports % 3 == 0) { uint64_t t = rt_now_ns(); hot_report(hot_ns ? (t - hot_ns) / 1e9 : 15.0); hot_ns = t; }
     static int tso_done; if (!tso_done) { tso_done = 1; tso_probe(); }
     uint64_t now = rt_now_ns(), fr = atomic_load(&g_frames);
     double secs = rp_ns ? (now - rp_ns) / 1e9 : 5.0, frames = (double)(fr - rp_frames);

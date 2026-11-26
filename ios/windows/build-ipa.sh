@@ -209,7 +209,7 @@ if stale "$OUT/steam.c" framework/runtime/steam.c "$0"; then
 fi
 # kernel32.c: GetEnvironmentVariable gives DXVK its DXVK_* settings (the runtime reports every variable unset)
 if stale "$OUT/kernel32.c" framework/runtime/kernel32.c ios/patches/framework/0004-environment-dxvk-settings.patch \
-    ios/patches/framework/0012-perf-counters-kernel32.patch "$0"; then
+    ios/patches/framework/0012-perf-counters-kernel32.patch ios/patches/framework/0015-hot-sites-kernel32.patch "$0"; then
   tr -d '\r' < framework/runtime/kernel32.c > "$OUT/kernel32.c.tmp"
   tr -d '\r' < ios/patches/framework/0004-environment-dxvk-settings.patch | patch -s "$OUT/kernel32.c.tmp"
   # which cores the game's main thread runs on, counted at its QueryPerformanceCounter calls (several a frame) for
@@ -221,6 +221,8 @@ if stale "$OUT/kernel32.c" framework/runtime/kernel32.c ios/patches/framework/00
   grep -q "rt_thread_named(name)" "$OUT/kernel32.c.tmp" || die "kernel32.c: thread name exception not found"
   # counters of the contended critical sections, Sleep and SwitchToThread ([sync] lines, ios/runtime/perf_ios.c)
   tr -d '\r' < ios/patches/framework/0012-perf-counters-kernel32.patch | patch -s "$OUT/kernel32.c.tmp"
+  # where contended critical sections and the main thread's Sleep(0) come from ([hot] lines)
+  tr -d '\r' < ios/patches/framework/0015-hot-sites-kernel32.patch | patch -s "$OUT/kernel32.c.tmp"
   mv "$OUT/kernel32.c.tmp" "$OUT/kernel32.c"
 fi
 # files.c: every failed CreateFile is logged with its Windows and host paths (a stall is often a missing file)
@@ -246,6 +248,8 @@ grep -q "static int next = 1;" "$OUT/handles.c.tmp" || die "handles.c: h_new's s
 tr -d '\r' < ios/patches/framework/0013-perf-counters-handles.patch | patch -s "$OUT/handles.c.tmp"
 # a wait on one event or semaphore that is already signaled returns without the handle mutex (SEKIRO_FASTWAIT=0: off)
 tr -d '\r' < ios/patches/framework/0014-lock-free-signaled-waits.patch | patch -s "$OUT/handles.c.tmp"
+# where waits come from ([hot] lines)
+tr -d '\r' < ios/patches/framework/0015-hot-sites-handles.patch | patch -s "$OUT/handles.c.tmp"
 # diagnostics: the objects threads poll, who made them, how often they were set ([sample] poll lines every 15 s)
 [ "$DIAG" = 1 ] && { tr -d '\r' < ios/patches/framework/0007-diagnose-polled-objects.patch | patch -s "$OUT/handles.c.tmp"; }
 # (0013) every acquisition of the handle mutex goes through hmu_lock, which counts the contended ones (and, 0014, fences)

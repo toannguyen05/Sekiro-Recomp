@@ -682,6 +682,28 @@ static int is_game_dir(const char *d) {
     // SEKIRO_AB=<variable>: an A/B of two benchmark runs without changing files between them. The variable is 1 at one
     // launch and 0 at the next (a launch count in Documents/Sekiro-ab.txt), and the log says which: run the game an even
     // number of times, then compare the logs of each side (ios/tools/bench/README.md).
+    // SEKIRO_VARIANTS=A=1,B=2|A=0|...: the same with any number of configurations, one per launch in turn (each a
+    // comma-separated list of assignments), e.g. SEKIRO_RT=0|SEKIRO_RT=1|SEKIRO_RT=1,SEKIRO_WORKGROUP=1.
+    {
+        const char *vs = getenv("SEKIRO_VARIANTS");
+        if (vs && *vs) {
+            NSString *d = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
+            NSString *f = [d stringByAppendingPathComponent:@"Sekiro-ab.txt"];
+            long n = [[NSString stringWithContentsOfFile:f encoding:NSUTF8StringEncoding error:nil] integerValue] + 1;
+            [[NSString stringWithFormat:@"%ld\n", n] writeToFile:f atomically:YES encoding:NSUTF8StringEncoding error:nil];
+            NSArray<NSString *> *all = [@(vs) componentsSeparatedByString:@"|"];
+            NSString *v = all[(NSUInteger)((n - 1) % (long)all.count)];
+            for (NSString *as in [v componentsSeparatedByString:@","]) {
+                NSRange eq = [as rangeOfString:@"="];
+                if (eq.location == NSNotFound) continue;
+                NSString *k = [[as substringToIndex:eq.location] stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet];
+                NSString *val = [[as substringFromIndex:eq.location + 1] stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet];
+                setenv(k.UTF8String, val.UTF8String, 1);
+            }
+            fprintf(stderr, "[bench] A/B launch %ld: variant %ld/%lu: %s\n", n, (n - 1) % (long)all.count + 1,
+                    (unsigned long)all.count, v.UTF8String);
+        }
+    }
     {
         const char *ab = getenv("SEKIRO_AB");
         if (ab && *ab) {
