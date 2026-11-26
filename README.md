@@ -64,6 +64,9 @@ The device runs on the way to gameplay needed these fixes:
 | 9 | abort in `RtlUnwindEx` when entering a map | `setjmp`/`longjmp` (translator fix 7, native `longjmp`) |
 
 ## M4: performance
+The CPU work (measurements, analysis, what was tried): `ios/perf/` (CPU_BOTTLENECKS.md first), the benchmark
+protocol and tools: `ios/tools/bench/`.
+
 Measured with the Metal HUD at the lowest settings, 1600x900: about 33 fps with 33.7 ms of GPU time per frame at
 first; now 60 fps in menus and light scenes (12.9 ms of GPU time), about 30–55 fps in gameplay (median 34), where
 the main thread mostly waits on DXVK for the GPU. Done so far:
