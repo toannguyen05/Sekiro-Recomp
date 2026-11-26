@@ -55,8 +55,13 @@ find_bid() {
   exit 1
 }
 [ -n "$BID" ] || find_bid
-rm -f "$OUT/Sekiro-recomp.log" "$OUT"/sekiro_*.log
+rm -f "$OUT/Sekiro-recomp.log" "$OUT"/Sekiro-recomp.[1-4].log "$OUT/Sekiro-profile.txt" "$OUT"/sekiro_*.log
 "$PMD" apps pull "${D[@]}" "$BID" /Documents/Sekiro-recomp.log "$OUT/" >/dev/null 2>&1 || echo "(no log in Documents yet)"
+# the logs of the 4 launches before (boot_ios.m keeps them: several benchmark runs pulled together), and the
+# sampler's cumulative per-function counts (SEKIRO_SAMPLE=1)
+for i in 1 2 3 4; do "$PMD" apps pull "${D[@]}" "$BID" "/Documents/Sekiro-recomp.$i.log" "$OUT/" >/dev/null 2>&1 || true; done
+"$PMD" apps pull "${D[@]}" "$BID" /Documents/Sekiro-profile.txt "$OUT/" >/dev/null 2>&1 || true
+ls "$OUT"/Sekiro-recomp.[1-4].log >/dev/null 2>&1 && echo "earlier launches: $(ls "$OUT"/Sekiro-recomp.[1-4].log | tr '\n' ' ')"
 # DXVK's logs, written to the game's working directory
 for l in sekiro_d3d11.log sekiro_dxgi.log; do "$PMD" apps pull "${D[@]}" "$BID" "/Documents/Sekiro/$l" "$OUT/" >/dev/null 2>&1 || true; done
 # the app's crash reports, and JetsamEvent reports: when iOS ends the app for its memory there is no Sekiro report

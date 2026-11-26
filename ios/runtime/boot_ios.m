@@ -35,6 +35,16 @@ static char g_exe[PATH_MAX], g_dir[PATH_MAX];
 static int g_argc; static char **g_argv;
 
 static NSString *log_path(NSString *docs) { return [docs stringByAppendingPathComponent:[NSString stringWithFormat:@"%s.log", rt_game.log_name]]; }
+// the logs of the last 5 launches: <name>.log (this one), <name>.1.log (the one before) ... <name>.4.log, so that
+// several benchmark runs can be made in a row and pulled together (ios/windows/device-log.sh)
+static void rotate_logs(NSString *docs) {
+    for (int i = 4; i >= 1; i--) {
+        NSString *from = i == 1 ? log_path(docs)
+            : [docs stringByAppendingPathComponent:[NSString stringWithFormat:@"%s.%d.log", rt_game.log_name, i - 1]];
+        NSString *to = [docs stringByAppendingPathComponent:[NSString stringWithFormat:@"%s.%d.log", rt_game.log_name, i]];
+        rename(from.fileSystemRepresentation, to.fileSystemRepresentation);
+    }
+}
 
 // SizeOfImage from a PE file's optional header, or 0
 static uint64_t pe_image_size(const char *path) {
@@ -651,7 +661,7 @@ static int is_game_dir(const char *d) {
     UIApplication *app = UIApplication.sharedApplication;
     static int started; if (started++) return;
     setvbuf(stderr, NULL, _IONBF, 0);
-    { NSString *d0 = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject; freopen(log_path(d0).fileSystemRepresentation, "w", stderr); setvbuf(stderr, NULL, _IONBF, 0); fprintf(stderr, "[boot] launched, strip claimed: %d\n", rt_guest_strip_claimed()); }
+    { NSString *d0 = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject; rotate_logs(d0); freopen(log_path(d0).fileSystemRepresentation, "w", stderr); setvbuf(stderr, NULL, _IONBF, 0); fprintf(stderr, "[boot] launched, strip claimed: %d\n", rt_guest_strip_claimed()); }
     // Documents/<log_name>.env: NAME=VALUE lines, set before anything starts and over the defaults below, so a
     // setting can change on the device without a new build (pushed over USB or written in the Files app), e.g.
     // SEKIRO_METALFX=1, DXVK_HUD=fps, MESA_* driver options. '#' starts a comment line.
