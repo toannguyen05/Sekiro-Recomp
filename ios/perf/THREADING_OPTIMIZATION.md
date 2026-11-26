@@ -77,6 +77,17 @@ bật và khi tắt.
 (Với 1 luồng, số dao động 290–1.470 ns giữa các lần đo ở mọi bản, do luồng phụ liên tục SetEvent trên `hmu`; fence
 không đổi gì đo được.) **Trên iPad: chưa đo** (BENCHMARK_RESULTS.md).
 
+## 5b. Vì sao tranh chấp critical section tăng gấp đôi sau 0014, và đo tiếp thế nào
+
+So mã trước/sau (commit `4686f88`): 0014 chỉ bỏ `hmu` khỏi các lần chờ đã báo hiệu sẵn; không đổi critical section.
+Trước đó mọi lần chờ của worker đi qua `hmu` (3.300–4.700 lần tranh chấp/s, 51–88 ms chờ/s): việc xếp hàng ở `hmu` làm
+các worker chậm lại và giãn ra. Bỏ nút đó, worker chạy vòng job nhanh hơn (lần chờ +30%/s) và dồn vào các khóa của
+chính game: số lần gặp khóa đang giữ 171–240k/s → 393–485k/s. fps vẫn +4%, luồng chính bị chặn −17%.
+
+Phần lớn khóa của engine đi qua `DLLightMutex::Lock` (`F_1419fbf60`, REA_ANALYSIS.md §3b). Dòng `[hot]` (patch 0015)
+cho biết từng khóa bị tranh chấp: địa chỉ khóa, hàm gọi (hai cấp: qua hàm bọc tới người gọi thật), nhóm luồng đang giữ.
+Chưa đổi cơ chế khóa: chưa có bằng chứng khóa nào, giữ bao lâu.
+
 ## 6. Các thay đổi tiếp theo, chỉ làm khi `[sync]` cho thấy cần
 
 | Thay đổi | Điều kiện kích hoạt | Rủi ro phải kiểm |

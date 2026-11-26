@@ -75,6 +75,32 @@ những truy cập chứng minh được.
 | LTO đầy đủ | | | không khả thi (bộ nhớ, thời gian) |
 | `-O3`, `-mcpu=apple-m4` | Không đổi ngữ nghĩa | chưa biết | chưa đo |
 
+## 5b. PGO (đang làm)
+
+Lý do chọn trước: GXWorker (nhóm tốn CPU nhất) và luồng chính chạy code nhiều lời gọi ảo nhỏ (REA_ANALYSIS.md §3b:
+`F_140382090` duyệt cây scene qua vtable). Với code dịch, mỗi lời gọi ảo là `call_ind` (tra bảng + `blr`) cùng xả/nạp
+thanh ghi guest. IR PGO đo đích của từng lời gọi gián tiếp; `-fprofile-use` biến đích nóng thành lời gọi trực tiếp có
+điều kiện (indirect call promotion, sau đó inline được trong cùng file), sắp lại khối nóng/lạnh và trọng số nhánh trong
+145 MB `__TEXT`. Không đổi ngữ nghĩa code (cùng C, chỉ đổi quyết định tối ưu của clang); rollback = build không `PGO`.
+
+- `PGO=gen bash ios/windows/build-ipa.sh …`: code game có bộ đếm; app ghi `Documents/Sekiro.profraw` mỗi 60 s.
+- `bash ios/windows/device-log.sh` kéo về; `bash ios/tools/bench/pgo-merge.sh` gộp thành `ios/build/pgo/sekiro.profdata`.
+- `PGO=use bash ios/windows/build-ipa.sh …`: build dùng profile. Đánh giá: A/B trên iPad với bản không PGO.
+- Đã kiểm: runtime `libclang_rt.profile_ios.a` và `llvm-profdata` có trong Xcode 21; một chương trình thử link được cho
+  iOS với `-fprofile-generate`, profile trên Mac có ghi được vị trí gọi gián tiếp.
+- LTO đầy đủ: không làm (1 GB C). ThinLTO: chưa đo; để sau PGO.
+
+## 5c. Bảng gọi gián tiếp hằng số (patch 0017, `CONST_FASTTAB=1`, bản B3)
+
+Mỗi lời gọi gián tiếp của code dịch (`call_ind`, cpu.h) nạp `rt_fast_lo`, `rt_fast_n` và con trỏ `rt_fast_tab` (mỗi cái
+`adrp`+`add`+`ldr`) rồi mới nạp phần tử bảng (phụ thuộc vào con trỏ). Cả ba cố định sau khởi động. Bản B3 biên dịch code
+game với giới hạn `.text` là hằng số (`0x140001000`, 2.694.085 mục, lấy từ `gen/tables.c`) và bảng là mảng tĩnh
+`rt_fast_arr`; `rt.c` kiểm tra giới hạn lúc khởi động (dừng nếu khác).
+
+Đo tĩnh (`otool`, `F_140382090`, hàm duyệt scene của GXWorker): 615 → 601 lệnh, `adrp` 23 → 9, `ldr` 112 → 91; một
+lời gọi ảo còn `mov/movk` (hằng), `cmp`, `lsr`, `adrp/add` (mảng), **một** `ldr`, `cbz`, `blr`. Toàn binary: 134.072
+`blr`. `__TEXT` 145 → 144 MB. Tác động lúc chạy: **chưa đo** (A/B B2 vs B3 trên iPad). Mặc định vẫn tắt.
+
 ## 6. Điều kiện trước khi đổi generator
 
 Mọi thay đổi generator áp lên 237k hàm. Trước khi chạy trên iPad: `framework/tests/insn_fuzz.py` (kiểm thử vi sai

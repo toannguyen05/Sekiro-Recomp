@@ -81,3 +81,28 @@ mục tiêu tiếp theo.
 Quan sát quan trọng: trong cảnh này **luồng chính là nút cổ chai (~17 ms/khung hình) và iOS chuyển nó qua lại giữa
 nhân P và E** (phần thời gian trên nhân P của nó theo từng cửa sổ 5 s: 0–100%, giảm dần; cả luồng probe ở QoS
 user-interactive cũng chạy trên nhân E), dù thermal 0, không tiết kiệm pin. Chỉ 4–8% tổng CPU nằm trên nhân P.
+
+## 8. Phiên đo tiếp theo (đã cài sẵn: B2 + `sched-variants.env`)
+
+Bản build (đều có 0014 bật):
+
+| Bản | Commit | Thêm gì | Dùng cho |
+|---|---|---|---|
+| B2 | `dba9c2f` | `[hot]` hai cấp (0015), `Sleep(0)` thích ứng 0016 (tắt, bật bằng biến), `SEKIRO_VARIANTS` | 7 lượt dưới đây |
+| B2-pgogen | `034adf1` | `PGO=gen`: code có bộ đếm, ghi `Sekiro.profraw` mỗi 60 s | một lượt chơi huấn luyện ~10 phút |
+| B3 | (0017) | `CONST_FASTTAB=1`: bảng gọi gián tiếp hằng số | A/B với B2 (cài xen kẽ) |
+
+7 lượt của `sched-variants.env` (mỗi lượt: Continue, 4 phút không chạm, đóng, nguội ~5–10 phút; app chỉ giữ 5 log
+nên kéo log sau lượt 4):
+
+| Lượt | Cấu hình | Câu hỏi |
+|---|---|---|
+| 1 | `SEKIRO_RT=1` (như trước) | tham chiếu |
+| 2 | `SEKIRO_RT=0` | real-time fail-safe có phải nguyên nhân chuyển xuống nhân E? |
+| 3 | `SEKIRO_RT=1`, ngân sách 16 ms | như trên, giữ RT |
+| 4 | `RT_NCPU=6` | ít worker hơn (runnable 153 ms vs CPU 87 ms mỗi khung hình: quá tải luồng) |
+| 5 | `SEKIRO_WORKGROUP=1` | work interval giữ luồng chính trên nhân P? |
+| 6 | `SEKIRO_YIELD_NAP=1` | vòng chờ `Yield()` bớt đốt CPU? |
+| 7 | `SEKIRO_SAMPLE=1` | profile: hàm nóng của GXWorker và luồng chính, `[hot]` |
+
+Sau đó: lượt huấn luyện PGO, rồi A/B PGO và B3; cuối cùng một lượt dài (30 phút) với cấu hình tốt nhất, đo ở 5/10/20/30 phút.

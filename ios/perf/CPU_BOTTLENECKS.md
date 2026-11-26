@@ -82,6 +82,17 @@ Hệ quả: 60 fps ổn định cần (a) iOS giữ luồng chính trên nhân P
 (b) giảm năng lượng CPU mỗi khung hình đủ nhiều để không vượt giới hạn (GXWorker ~22–29 ms/khung hình là nhóm lớn
 nhất), hoặc cả hai. Không có số nào cho thấy giảm đồ họa sẽ giải quyết (đã ở LOW).
 
+## 4d. Kiểm lại nguyên nhân P → E: chính sách real-time (giả thuyết, chưa kiểm chứng)
+
+`SEKIRO_RT=1` (đang dùng) đặt luồng chính và dxvk-cs vào THREAD_TIME_CONSTRAINT_POLICY: chu kỳ 16,7 ms, **ngân sách
+tính toán 10 ms** (`boot_ios.m` `set_realtime`). XNU hạ một luồng real-time chạy quá ngân sách mà không nhả CPU
+xuống ưu tiên thường trong một thời gian (fail-safe). Trong các log A/B, việc chuyển sang nhân E xảy ra đúng khi luồng
+chính vượt ~10 ms mỗi khung hình (ab1: 8,4 → 11,2 → 17 ms; ab4: lên ~11 ms ở t≈156 s rồi rời nhân P), và `[power]`
+tính CPU của luồng chính vào QoS "DEF". Ngược lại: luồng probe (không real-time, QoS user-interactive) cũng chạy trên
+nhân E, nên giới hạn ở mức hệ thống vẫn có thể là nguyên nhân. Phân xử bằng A/B 4 cấu hình (`sched-variants.env`):
+RT tắt / RT 10 ms / RT 16 ms / RT + work interval (work interval cần RT; `sekiro_frame_boundary` mở interval
+16,6 ms ở bộ giới hạn khung hình của game: `tools/probes.txt` `0x1411ab887`).
+
 ## 5. Giả thuyết, xếp theo khả năng có tác động
 
 | # | Giả thuyết | Bằng chứng hiện có | Cách xác nhận |
