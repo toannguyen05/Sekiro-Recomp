@@ -20,6 +20,13 @@ What every CPU change is judged with. The numbers come from the lines `ios/runti
    Markdown table, `--from`/`--to` choose the window (seconds since the app started; by default from 20 s after
    loading to the end).
 
+## A/B without touching the device between runs
+
+`SEKIRO_AB=<variable>` in the environment file sets the variable to 1 at one launch and 0 at the next (a launch
+count in `Documents/Sekiro-ab.txt`), and the log says which (`[bench] A/B launch N: VAR=x`; `analyze_log.py` shows
+it as the "A/B side" row). `bench60-ab.env` does that with `SEKIRO_FASTWAIT` (patch 0014): copy it once, run the
+game 4 times (A B A B, cooling down in between), pull the 5 logs with `device-log.sh`.
+
 ## Comparing builds
 
 - First an A/A pair: the same build twice. Its spread is the noise floor; a change smaller than it is no result.

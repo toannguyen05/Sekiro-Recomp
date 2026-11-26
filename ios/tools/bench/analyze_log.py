@@ -15,13 +15,15 @@ NUM = r"(-?[\d.]+)"
 
 
 def parse(path):
-    d = {"ft": [], "fps": [], "cpu": [], "power": [], "sync": [], "syncg": [], "perf": []}
+    d = {"ft": [], "fps": [], "cpu": [], "power": [], "sync": [], "syncg": [], "perf": [], "ab": ""}
     last_t = 0.0
     for line in open(path, errors="replace"):
         m = re.search(r"\bt=" + NUM, line)
         t = float(m.group(1)) if m else None
         if t is not None: last_t = t
-        if line.startswith("[ft] "):
+        if line.startswith("[bench] A/B launch"):
+            d["ab"] = line.split(":", 1)[1].strip()
+        elif line.startswith("[ft] "):
             vals = line.split()[2:]
             d["ft"].append((t, [int(v) / 10.0 for v in vals if v.isdigit()]))
         elif line.startswith("[fps] "):
@@ -75,7 +77,8 @@ def window(d, lo, hi):
         lo = steady[0] + 20 if steady else 0
     if hi is None: hi = float("inf")
     pick = lambda xs: [x for x in xs if x.get("t") is not None and lo <= x["t"] <= hi]
-    w = {k: pick(v) for k, v in d.items() if k != "ft"}
+    w = {k: pick(v) for k, v in d.items() if k not in ("ft", "ab")}
+    w["ab"] = d["ab"]
     w["ft"] = [v for t, vals in d["ft"] if t is not None and lo <= t <= hi for v in vals]
     w["lo"], w["hi"] = lo, hi
     return w
@@ -147,6 +150,7 @@ def main(argv):
     names = [p.rsplit("/", 1)[-1] for p in logs]
     rows = [["metric"] + names]
     rows.append(["window (s)"] + ["%.0f-%s" % (w["lo"], "end" if w["hi"] == float("inf") else "%.0f" % w["hi"]) for w in wins])
+    if any(w["ab"] for w in wins): rows.append(["A/B side"] + [w["ab"] or "-" for w in wins])
     for k in keys:
         row = [k]
         base = res[0].get(k)

@@ -679,6 +679,20 @@ static int is_game_dir(const char *d) {
             fprintf(stderr, "[boot] env %s=%s (%s)\n", k.UTF8String, v.UTF8String, path.lastPathComponent.UTF8String);
         }
     }
+    // SEKIRO_AB=<variable>: an A/B of two benchmark runs without changing files between them. The variable is 1 at one
+    // launch and 0 at the next (a launch count in Documents/Sekiro-ab.txt), and the log says which: run the game an even
+    // number of times, then compare the logs of each side (ios/tools/bench/README.md).
+    {
+        const char *ab = getenv("SEKIRO_AB");
+        if (ab && *ab) {
+            NSString *d = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
+            NSString *f = [d stringByAppendingPathComponent:@"Sekiro-ab.txt"];
+            long n = [[NSString stringWithContentsOfFile:f encoding:NSUTF8StringEncoding error:nil] integerValue] + 1;
+            [[NSString stringWithFormat:@"%ld\n", n] writeToFile:f atomically:YES encoding:NSUTF8StringEncoding error:nil];
+            setenv(ab, n % 2 ? "1" : "0", 1);
+            fprintf(stderr, "[bench] A/B launch %ld: %s=%s\n", n, ab, n % 2 ? "1" : "0");
+        }
+    }
     // <prefix>_METALFX=1: KosmicKrisp scales each frame up to the screen's pixels with MetalFX (DOOM-Recomp
     // ios/patches/mesa/0004, which works on framework patch 0002's Metal 3 present)
     {
