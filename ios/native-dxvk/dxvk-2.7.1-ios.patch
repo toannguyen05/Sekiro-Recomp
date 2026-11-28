@@ -12,6 +12,243 @@ index 17530f5..3c60afe 100644
    
    HRESULT createDxgiFactory(UINT Flags, REFIID riid, void **ppFactory) {
      try {
+diff --git a/src/dxvk/dxvk_graphics.cpp b/src/dxvk/dxvk_graphics.cpp
+index b9fbaad..abe2374 100644
+--- a/src/dxvk/dxvk_graphics.cpp
++++ b/src/dxvk/dxvk_graphics.cpp
+@@ -1077,6 +1077,21 @@ namespace dxvk {
+         // Keep pipeline object locked, at worst we're going to stall
+         // a state cache worker and the current thread needs priority.
+         bool canCreateBasePipeline = this->canCreateBasePipeline(state);
++
++        // dxvk.asyncPipelines (iOS port): without graphics pipeline libraries (KosmicKrisp has none) every new
++        // pipeline would be compiled right here, on the CS thread, 50-600 ms during which the frame waits. Instead
++        // add the instance without a handle and let a worker compile it (compilePipeline finds the instance and
++        // stores the handle); until then getHandle() is null and the context skips the draws that need it, with
++        // the pipeline state left dirty so the next draw tries again.
++        if (!canCreateBasePipeline && m_device->config().asyncPipelines) {
++          instance = &(*m_pipelines.emplace(state, VK_NULL_HANDLE, VK_NULL_HANDLE, computeAttachmentMask(state)));
++          m_stats->numGraphicsPipelines += 1;
++          lock.unlock();
++
++          m_workers->compileGraphicsPipeline(this, state, DxvkPipelinePriority::High);
++          return DxvkGraphicsPipelineHandle();
++        }
++
+         instance = this->createInstance(state, canCreateBasePipeline);
+ 
+         // Unlock here since we may dispatch the pipeline to a worker,
+diff --git a/src/dxvk/dxvk_options.cpp b/src/dxvk/dxvk_options.cpp
+index 76eb57f..0fbc1dc 100644
+--- a/src/dxvk/dxvk_options.cpp
++++ b/src/dxvk/dxvk_options.cpp
+@@ -16,6 +16,7 @@ namespace dxvk {
+     latencyTolerance      = config.getOption<int32_t> ("dxvk.latencyTolerance",       1000);
+     disableNvLowLatency2  = config.getOption<Tristate>("dxvk.disableNvLowLatency2",   Tristate::Auto);
+     hideIntegratedGraphics = config.getOption<bool>   ("dxvk.hideIntegratedGraphics", false);
++    asyncPipelines        = config.getOption<bool>    ("dxvk.asyncPipelines",         false);
+     zeroMappedMemory      = config.getOption<bool>    ("dxvk.zeroMappedMemory",       false);
+     allowFse              = config.getOption<bool>    ("dxvk.allowFse",               false);
+     deviceFilter          = config.getOption<std::string>("dxvk.deviceFilter",        "");
+diff --git a/src/dxvk/dxvk_options.h b/src/dxvk/dxvk_options.h
+index a0d07d3..fb9ae55 100644
+--- a/src/dxvk/dxvk_options.h
++++ b/src/dxvk/dxvk_options.h
+@@ -54,6 +54,11 @@ namespace dxvk {
+     // incorrectly assume monitor layouts.
+     bool hideIntegratedGraphics = false;
+ 
++    /// iOS port: graphics pipelines that can't be fast-linked are compiled by
++    /// the pipeline workers, and draws are skipped until they are ready,
++    /// instead of compiling them on the CS thread (a stall of the frame).
++    bool asyncPipelines = false;
++
+     /// Clears all mapped memory to zero.
+     bool zeroMappedMemory = false;
+ 
+diff --git a/src/dxvk/dxvk_pipemanager.cpp b/src/dxvk/dxvk_pipemanager.cpp
+index b0b03f9..a06137f 100644
+--- a/src/dxvk/dxvk_pipemanager.cpp
++++ b/src/dxvk/dxvk_pipemanager.cpp
+@@ -392,9 +392,11 @@ namespace dxvk {
+     std::lock_guard<dxvk::mutex> lock(m_mutex);
+     DxvkShaderPipelineLibraryKey key;
+ 
++    // the default key as a copy, not std::tuple(): Xcode's libc++ (iOS SDK 27) instantiates tuple_element<0> of the
++    // key tuple when it looks for the key in the arguments, an error for an empty tuple
+     auto iter = m_shaderLibraries.emplace(
+       std::piecewise_construct,
+-      std::tuple(),
++      std::tuple(key),
+       std::tuple(m_device, this, key));
+     return &iter.first->second;
+   }
+diff --git a/src/util/log/log.cpp b/src/util/log/log.cpp
+index 5158cd7..1f04e4a 100644
+--- a/src/util/log/log.cpp
++++ b/src/util/log/log.cpp
+@@ -46,6 +46,12 @@ namespace dxvk {
+   
+   
+   void Logger::emitMsg(LogLevel level, const std::string& message) {
++#ifdef __APPLE__
++    // a recompiled game's runtime sets DXVK_LOG_LEVEL from its settings file after static initialization, where
++    // the logger was constructed: read it again once, at the first message
++    static std::once_flag s_levelOnce;
++    std::call_once(s_levelOnce, [this] { m_minLevel = getMinLogLevel(); });
++#endif
+     if (level >= m_minLevel) {
+       std::lock_guard<dxvk::mutex> lock(m_mutex);
+       
+diff --git a/src/util/log/log.h b/src/util/log/log.h
+index ddfdaad..9036f0f 100644
+--- a/src/util/log/log.h
++++ b/src/util/log/log.h
+@@ -50,7 +50,11 @@ namespace dxvk {
+     
+     static Logger     s_instance;
+     
++#ifdef __APPLE__
++    LogLevel          m_minLevel;   // read again at the first message (log.cpp)
++#else
+     const LogLevel    m_minLevel;
++#endif
+     const std::string m_fileName;
+     
+     dxvk::mutex       m_mutex;
+diff --git a/src/util/thread.h b/src/util/thread.h
+index 2c20c02..886b427 100644
+--- a/src/util/thread.h
++++ b/src/util/thread.h
+@@ -7,6 +7,12 @@
+ #include <thread>
+ #include <utility>
+ 
++#ifdef __APPLE__
++#include <memory>
++#include <pthread.h>
++#include <system_error>
++#endif
++
+ #include "util_error.h"
+ 
+ #include "./com/com_include.h"
+@@ -305,6 +311,115 @@ namespace dxvk {
+ 
+   };
+ 
++#elif defined(__APPLE__)
++  /**
++   * \brief A pthread with an 8 MB stack
++   *
++   * std::thread on iOS gets the 512 KB default stack of secondary threads, and DXVK's workers run the Vulkan
++   * driver's shader compiler (KosmicKrisp: SPIR-V -> NIR -> MSL) inside vkCreate*Pipelines.
++   */
++  class thread {
++  public:
++    using native_handle_type = pthread_t;
++
++    thread() = default;
++
++    template<typename Fn>
++    explicit thread(Fn&& fn) {
++      auto* proc = new std::function<void()>(std::forward<Fn>(fn));
++      pthread_attr_t attr;
++      pthread_attr_init(&attr);
++      pthread_attr_setstacksize(&attr, 8u << 20);
++      int r = pthread_create(&m_handle, &attr, &thread::entry, proc);
++      pthread_attr_destroy(&attr);
++      if (r) {
++        delete proc;
++        throw std::system_error(r, std::generic_category(), "pthread_create");
++      }
++      m_joinable = true;
++    }
++
++    thread(thread&& other) noexcept
++    : m_handle(other.m_handle), m_joinable(other.m_joinable) {
++      other.m_joinable = false;
++    }
++
++    thread& operator = (thread&& other) noexcept {
++      if (m_joinable)
++        std::terminate();
++      m_handle = other.m_handle;
++      m_joinable = other.m_joinable;
++      other.m_joinable = false;
++      return *this;
++    }
++
++    thread(const thread&) = delete;
++    thread& operator = (const thread&) = delete;
++
++    ~thread() {
++      if (m_joinable)
++        std::terminate();
++    }
++
++    bool joinable() const {
++      return m_joinable;
++    }
++
++    void join() {
++      if (m_joinable) {
++        pthread_join(m_handle, nullptr);
++        m_joinable = false;
++      }
++    }
++
++    void detach() {
++      if (m_joinable) {
++        pthread_detach(m_handle);
++        m_joinable = false;
++      }
++    }
++
++    native_handle_type native_handle() const {
++      return m_handle;
++    }
++
++    static uint32_t hardware_concurrency() {
++      return std::thread::hardware_concurrency();
++    }
++
++    void set_priority(ThreadPriority priority) {
++      // Kept at the creator's priority and QoS, as the translated DXVK's threads were (the runtime's
++      // SetThreadPriority does nothing): Lowest is the pipeline workers, whose compiles a draw may be waiting for
++      (void)priority;
++    }
++
++  private:
++
++    static void* entry(void* arg) {
++      std::unique_ptr<std::function<void()>> proc(static_cast<std::function<void()>*>(arg));
++      (*proc)();
++      return nullptr;
++    }
++
++    pthread_t m_handle = { };
++    bool      m_joinable = false;
++  };
++
++  using mutex              = std::mutex;
++  using recursive_mutex    = std::recursive_mutex;
++  using condition_variable = std::condition_variable;
++
++  namespace this_thread {
++    inline void yield() {
++      std::this_thread::yield();
++    }
++
++    uint32_t get_id();
++
++    inline bool isInModuleDetachment() {
++      return false;
++    }
++  }
+ #else
+   class thread : public std::thread {
+   public:
 diff --git a/src/util/util_bit.h b/src/util/util_bit.h
 index 2a53025..072143b 100644
 --- a/src/util/util_bit.h
@@ -30,10 +267,10 @@ index 2a53025..072143b 100644
    uint32_t pack(T& dst, uint32_t& shift, T src, uint32_t count) {
      constexpr uint32_t Bits = 8 * sizeof(T);
 diff --git a/src/util/util_env.cpp b/src/util/util_env.cpp
-index c86c3ab..f10709d 100644
+index c86c3ab..b6666d3 100644
 --- a/src/util/util_env.cpp
 +++ b/src/util/util_env.cpp
-@@ -6,6 +6,10 @@
+@@ -6,6 +6,11 @@
  #ifdef __linux__
  #include <unistd.h>
  #include <limits.h>
@@ -41,14 +278,18 @@ index c86c3ab..f10709d 100644
 +#include <mach-o/dyld.h>
 +#include <pthread.h>
 +#include <limits.h>
++extern "C" void rt_thread_named(const char*) __attribute__((weak_import));
  #elif defined(__FreeBSD__)
  #include <sys/sysctl.h>
  #include <unistd.h>
-@@ -93,6 +97,12 @@ namespace dxvk::env {
+@@ -93,6 +98,15 @@ namespace dxvk::env {
      size_t count = readlink("/proc/self/exe", exePath.data(), exePath.size());
  
      return std::string(exePath.begin(), exePath.begin() + count);
 +#elif defined(__APPLE__)
++    // a recompiled game: the Windows executable's name (app profiles, log names, VkApplicationInfo)
++    if (const char* guest = getenv("DXVK_GUEST_EXE"))
++      return std::string(guest);
 +    char exePath[PATH_MAX] = {};
 +    uint32_t size = PATH_MAX;
 +    if (_NSGetExecutablePath(exePath, &size) != 0)
@@ -57,12 +298,15 @@ index c86c3ab..f10709d 100644
  #elif defined(__FreeBSD__)
      int mib[4] = {CTL_KERN, KERN_PROC, KERN_PROC_PATHNAME, getpid()};
      char exePath[PATH_MAX] = {};
-@@ -127,7 +137,11 @@ namespace dxvk::env {
+@@ -127,7 +141,14 @@ namespace dxvk::env {
  #else
      std::array<char, 16> posixName = {};
      dxvk::str::strlcpy(posixName.data(), name.c_str(), 16);
 +#ifdef __APPLE__
 +    ::pthread_setname_np(posixName.data());
++    // the recompiled game's runtime (ios/runtime/boot_ios.m): per-name QoS and real-time policy, as for its own threads
++    if (rt_thread_named)
++      rt_thread_named(posixName.data());
 +#else
      ::pthread_setname_np(pthread_self(), posixName.data());
 +#endif

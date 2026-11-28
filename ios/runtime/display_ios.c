@@ -237,6 +237,38 @@ void I_user32_dll_ChangeDisplaySettingsExW(CPU *c) { change_settings(A1, 1, (uin
 void I_user32_dll_ChangeDisplaySettingsA(CPU *c) { change_settings(A0, 0, (uint32_t)A1); RET(0); }
 void I_user32_dll_ChangeDisplaySettingsW(CPU *c) { change_settings(A0, 1, (uint32_t)A1); RET(0); }
 
+// ---------------- native callers (DXVK native's WSI backend, ios/native-dxvk/wsi) ----------------
+// The same displays, modes and emulated mode changes the user32 functions above give the game.
+int rt_display_count(void) { return disp_count(); }
+int rt_display_rect(int i, int32_t r[4]) {
+    if (i < 0 || i >= disp_count()) return 0;
+    const Disp *d = &disps[i];
+    r[0] = d->x; r[1] = d->y; r[2] = d->x + (int32_t)d->w; r[3] = d->y + (int32_t)d->h;
+    return 1;
+}
+// mode -1: current (maybe emulated), -2: the desktop (native) mode, else an index into the mode list
+int rt_display_mode(int i, int mode, uint32_t *w, uint32_t *h, uint32_t *hz) {
+    if (i < 0 || i >= disp_count()) return 0;
+    const Disp *d = &disps[i];
+    if (mode == -1) { *w = d->w; *h = d->h; *hz = d->hz; return 1; }
+    if (mode == -2) { *w = d->nw; *h = d->nh; *hz = d->hz; return 1; }
+    if (mode < 0 || mode >= d->nmodes) return 0;
+    *w = d->modes[mode].w; *h = d->modes[mode].h; *hz = d->modes[mode].hz;
+    return 1;
+}
+// as ChangeDisplaySettings: 0x0 (or the native size) restores the desktop mode
+void rt_display_set_mode(int i, uint32_t w, uint32_t h) {
+    if (i != 0 || !disp_count()) return;
+    Disp *d = &disps[0];
+    if (!w || !h) { w = d->nw; h = d->nh; }
+    if (w == d->w && h == d->h) return;
+    d->w = w; d->h = h;
+    int native = w == d->nw && h == d->nh;
+    rt_log("[display] display mode %ux%u%s (DXGI)\n", w, h, native ? " (native)" : " (emulated: scaled to the screen)");
+    cocoa_set_virtual_screen(native ? 0 : (int)w, native ? 0 : (int)h);
+    win_relayout();
+}
+
 // ---------------- gamma ----------------
 static uint16_t gamma_ramp[3][256];
 static int gamma_set;

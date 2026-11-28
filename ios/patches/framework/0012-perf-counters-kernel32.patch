@@ -1,0 +1,72 @@
+Performance counters (ios/runtime/rt_perf.h, reported by perf_ios.c): contended critical sections, Sleep and
+SwitchToThread, per thread. Applied by build-ipa.sh after 0004 and its edits.
+--- a/runtime/kernel32.c
++++ b/runtime/kernel32.c
+@@ -1,6 +1,7 @@
+ #include <stdatomic.h>
+ // kernel32: process/startup, memory, strings, time, synchronization basics.
+ #include "rt.h"
++#include "rt_perf.h"   // counters (ios/patches/framework/0012)
+ #include "game.h"
+ #include <pthread.h>
+ #include <sys/mman.h>
+@@ -98,8 +99,13 @@
+     struct timespec ts = { ms / 1000, (long)(ms % 1000) * 1000000 };
+     while (nanosleep(&ts, &ts) && errno == EINTR) {}
+ }
+-void I_kernel32_dll_Sleep(CPU *c) { uint32_t ms = (uint32_t)A0; long_sleep_note(c, ms); if (ms) sleep_ms(ms); else sched_yield(); }
+-void I_kernel32_dll_SleepEx(CPU *c) { uint32_t ms = (uint32_t)A0; long_sleep_note(c, ms); if (ms) sleep_ms(ms); else sched_yield(); RET(0); }
++static void count_sleep(uint32_t ms) {
++    RtPerfT *pf = rt_perf_tls();
++    if (!ms) pf->sleep0++;
++    else { pf->sleepn++; if (ms != 0xFFFFFFFFu) pf->sleepn_ns += (uint64_t)ms * 1000000u; }
++}
++void I_kernel32_dll_Sleep(CPU *c) { uint32_t ms = (uint32_t)A0; long_sleep_note(c, ms); count_sleep(ms); if (ms) sleep_ms(ms); else sched_yield(); }
++void I_kernel32_dll_SleepEx(CPU *c) { uint32_t ms = (uint32_t)A0; long_sleep_note(c, ms); count_sleep(ms); if (ms) sleep_ms(ms); else sched_yield(); RET(0); }
+ // The engine waits for frame/job completion in `while (flag) SwitchToThread();` loops. Yielding in a tight
+ // loop keeps a core busy (and on Apple Silicon competes with the job workers for performance cores), so once a
+ // thread has yielded many times in a row within microseconds it naps briefly instead: at most ~20 us of extra
+@@ -115,7 +121,8 @@
+         static _Atomic uint64_t calls, naps; calls++; if (run > 64) naps++;
+         if (calls % 200000 == 0) rt_log("[yield] %llu calls, %llu naps\n", (unsigned long long)calls, (unsigned long long)naps);
+     }
+-    if (!plain && run > 64) { struct timespec ts = { 0, 20000 }; nanosleep(&ts, NULL); }
++    RtPerfT *pf = rt_perf_tls(); pf->yields++;
++    if (!plain && run > 64) { pf->naps++; struct timespec ts = { 0, 20000 }; nanosleep(&ts, NULL); }
+     else sched_yield();
+     RET(1);
+ }
+@@ -324,17 +331,20 @@
+ #include <os/os_sync_wait_on_address.h>
+ static inline uint32_t cs_self(CPU *c) { return rd32(c->gsbase + 0x48); }
+ static void cs_wait(_Atomic uint32_t *w) {
++    RtPerfT *pf = rt_perf_tls(); pf->cs_slow++;
+     uint32_t v = 0;
+     for (int i = 0; i < 64; i++) {   // brief spin: most guest critical sections are short
+         v = atomic_load_explicit(w, memory_order_relaxed);
+-        if (v == 0 && atomic_compare_exchange_weak_explicit(w, &v, 1, memory_order_acquire, memory_order_relaxed)) return;
++        if (v == 0 && atomic_compare_exchange_weak_explicit(w, &v, 1, memory_order_acquire, memory_order_relaxed)) { pf->cs_spun++; return; }
+         __builtin_arm_yield();
+     }
++    uint64_t t0 = rt_now_ns(); pf->cs_park++;
+     v = atomic_exchange_explicit(w, 2, memory_order_acquire);
+     while (v != 0) {
+         os_sync_wait_on_address(w, 2, 4, OS_SYNC_WAIT_ON_ADDRESS_NONE);
+         v = atomic_exchange_explicit(w, 2, memory_order_acquire);
+     }
++    pf->cs_park_ns += rt_now_ns() - t0;
+ }
+ void rt_cs_enter(CPU *c, uint64_t cs) {
+     uint32_t me = cs_self(c);
+@@ -358,8 +368,10 @@
+     (void)c;
+     if (--(*P32(cs + 12))) return;
+     atomic_store_explicit((_Atomic uint64_t *)P64(cs + 16), 0, memory_order_relaxed);
+-    if (atomic_exchange_explicit((_Atomic uint32_t *)P32(cs + 8), 0, memory_order_release) == 2)
++    if (atomic_exchange_explicit((_Atomic uint32_t *)P32(cs + 8), 0, memory_order_release) == 2) {
++        rt_perf_tls()->cs_wake++;
+         os_sync_wake_by_address_any((void *)P32(cs + 8), 4, OS_SYNC_WAKE_BY_ADDRESS_NONE);
++    }
+ }
+ void I_kernel32_dll_InitializeCriticalSection(CPU *c) { memset(PTR(A0), 0, 40); }
+ void I_kernel32_dll_InitializeCriticalSectionAndSpinCount(CPU *c) { memset(PTR(A0), 0, 40); RET(1); }

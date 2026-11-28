@@ -1,0 +1,17 @@
+Where waits come from ([hot] lines, perf_ios.c): the guest caller and object kind of 1 wait in 64. Applied by
+build-ipa.sh after 0014.
+--- a/runtime/handles.c
++++ b/runtime/handles.c
+@@ -556,6 +556,12 @@
+     // does under hmu. SEKIRO_FASTWAIT=0 in the environment file turns it off.
+     static int fast = -1;
+     if (fast < 0) { const char *e = getenv("SEKIRO_FASTWAIT"); fast = !(e && *e == '0'); }
++    // (0015) 1 wait in 64: its guest caller and object kind ([hot] lines, perf_ios.c)
++    if (!(++pf->hot_tick_wait & 63)) {
++        CPU *cc = rt_cur();
++        HObj *o0 = n >= 1 && hs[0] != ~1ull ? h_get(hs[0]) : NULL;
++        if (cc) rt_hot_wait(cc->rsp, !o0 ? 3 : o0->type == HT_EVENT ? (o0->manual ? 0 : 1) : o0->type == HT_SEMAPHORE ? 2 : 3);
++    }
+     if (fast && n == 1 && hs[0] != ~1ull) {
+         HObj *o = h_get(hs[0]);
+         if (o && ((o->type == HT_EVENT && (o->manual ? __atomic_load_n(&o->state, __ATOMIC_ACQUIRE) != 0 : take_event(o))) ||

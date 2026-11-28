@@ -1,0 +1,95 @@
+Performance counters (ios/runtime/rt_perf.h, reported by perf_ios.c): handle mutex contention, waits, wakes, SRW
+locks and condition variables, per thread. Applied by build-ipa.sh after 0002/0009 and before 0007; build-ipa.sh then
+turns every pthread_mutex_lock(&hmu) into hmu_lock().
+--- a/runtime/handles.c
++++ b/runtime/handles.c
+@@ -5,6 +5,7 @@
+ // constant semaphore releases wake all ~20 workers each time, piling them up on hmu.
+ #include "rt.h"
+ #include "handles.h"
++#include "rt_perf.h"   // counters (ios/patches/framework/0013)
+ #include <pthread.h>
+ #include <pthread/qos.h>
+ #include <time.h>
+@@ -13,6 +14,14 @@
+ 
+ static pthread_mutex_t hmu = PTHREAD_MUTEX_INITIALIZER;
+ static pthread_cond_t hcv = PTHREAD_COND_INITIALIZER;
++// (0013) hmu found held: counted, with the time waited. build-ipa.sh turns every pthread_mutex_lock(&hmu) into this.
++static pthread_mutex_t *const hmu_p = &hmu;
++static inline void hmu_lock(void) {
++    if (!pthread_mutex_trylock(hmu_p)) return;
++    RtPerfT *pf = rt_perf_tls(); uint64_t t0 = rt_now_ns();
++    pthread_mutex_lock(hmu_p);
++    pf->hmu_contended++; pf->hmu_wait_ns += rt_now_ns() - t0;
++}
+ #define NH 65536
+ static HObj *htab[NH];
+ 
+@@ -48,8 +57,8 @@
+ void h_signal_all(void) { pthread_cond_broadcast(&hcv); }
+ 
+ typedef struct WNode { pthread_cond_t *cv; struct WNode *next; } WNode;
+-void h_wake(HObj *o) { for (WNode *n = o->waiters; n; n = n->next) pthread_cond_signal(n->cv); }
+-static void wake_n(HObj *o, int64_t k) { for (WNode *n = o->waiters; n && k > 0; n = n->next, k--) pthread_cond_signal(n->cv); }
++void h_wake(HObj *o) { RtPerfT *pf = rt_perf_tls(); pf->set_event++; for (WNode *n = o->waiters; n; n = n->next) { pthread_cond_signal(n->cv); pf->wakes++; } }
++static void wake_n(HObj *o, int64_t k) { RtPerfT *pf = rt_perf_tls(); pf->rel_sem++; for (WNode *n = o->waiters; n && k > 0; n = n->next, k--) { pthread_cond_signal(n->cv); pf->wakes++; } }
+ static pthread_cond_t *self_cv(void) {
+     static __thread pthread_cond_t *cv;
+     if (!cv) { cv = malloc(sizeof *cv); pthread_cond_init(cv, NULL); }
+@@ -121,7 +130,7 @@
+     }
+     if (o < sz) snprintf(out + o, sz - o, ")");
+ }
+-uint32_t h_wait(int n, const uint64_t *hs, int all, uint32_t ms) {
++static uint32_t h_wait_impl(int n, const uint64_t *hs, int all, uint32_t ms) {   // (0013) h_wait, below, counts
+     uint32_t tid = rt_thread_id();
+     if (n > 64) n = 64;
+     note_wait(tid, n, hs, all, ms);
+@@ -255,8 +264,13 @@
+ }
+ static void srw_lock(SRW *s, int excl) {
+     pthread_mutex_lock(&s->m);
+-    if (excl) { while (s->writer || s->readers) pthread_cond_wait(&s->c, &s->m); s->writer = 1; }
+-    else { while (s->writer) pthread_cond_wait(&s->c, &s->m); s->readers++; }
++    if (excl ? (s->writer || s->readers) : s->writer) {   // (0013) had to wait: counted, with the time
++        RtPerfT *pf = rt_perf_tls(); uint64_t t0 = rt_now_ns(); pf->srw_wait++;
++        if (excl) while (s->writer || s->readers) pthread_cond_wait(&s->c, &s->m);
++        else while (s->writer) pthread_cond_wait(&s->c, &s->m);
++        pf->srw_wait_ns += rt_now_ns() - t0;
++    }
++    if (excl) s->writer = 1; else s->readers++;
+     pthread_mutex_unlock(&s->m);
+ }
+ static int srw_try(SRW *s, int excl) {
+@@ -303,10 +317,12 @@
+     uint64_t s0 = v->seq;
+     unlock(lk);
+     int timed_out = 0;
++    RtPerfT *pf = rt_perf_tls(); uint64_t t0 = rt_now_ns(); pf->cv_sleep++;   // (0013)
+     while (v->seq == s0 && !timed_out) {
+         if (ms == 0xFFFFFFFFu) pthread_cond_wait(&v->c, &v->m);
+         else if (pthread_cond_timedwait(&v->c, &v->m, &ts) == ETIMEDOUT) timed_out = 1;
+     }
++    pf->cv_sleep_ns += rt_now_ns() - t0;
+     pthread_mutex_unlock(&v->m);
+     lock(lk);
+     if (timed_out) { set_last_error(1460); return 0; }   // ERROR_TIMEOUT
+@@ -492,3 +508,17 @@
+     pthread_mutex_lock(&hmu); timer_close(o); pthread_mutex_unlock(&hmu);
+     RET(1);
+ }
++
++// (0013) every wait counted: satisfied at once, a failed poll (timeout 0), blocked (and for how long: more than 20 us),
++// timed out. The wait itself is h_wait_impl, above.
++uint32_t h_wait(int n, const uint64_t *hs, int all, uint32_t ms) {
++    RtPerfT *pf = rt_perf_tls(); uint64_t t0 = rt_now_ns();
++    uint32_t r = h_wait_impl(n, hs, all, ms);
++    uint64_t dt = rt_now_ns() - t0;
++    pf->wait_calls++;
++    if (r == 0x102 && ms == 0) pf->wait_poll_fail++;
++    else if (r == 0x102) { pf->wait_timeouts++; pf->wait_blocked++; pf->wait_blocked_ns += dt; }
++    else if (dt > 20000) { pf->wait_blocked++; pf->wait_blocked_ns += dt; }
++    else pf->wait_immediate++;
++    return r;
++}

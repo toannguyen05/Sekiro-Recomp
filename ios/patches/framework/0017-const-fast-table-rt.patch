@@ -1,0 +1,31 @@
+The indirect call table as the static array the 0017 cpu.h indexes (with CONST_FASTTAB=1), checked against the bounds
+the code was compiled for. Applied by build-ipa.sh after 0011.
+--- a/runtime/rt.c
++++ b/runtime/rt.c
+@@ -91,12 +91,25 @@
+ }
+ // Direct lookup for 16-byte-aligned function addresses (nearly all of them): one load instead of a
+ // binary search over ~144k entries on every indirect call. Read-only after startup.
+-gfn *rt_fast_tab; uint64_t rt_fast_lo, rt_fast_n;   // covers .text only (~16 MB)
++gfn *rt_fast_tab; uint64_t rt_fast_lo, rt_fast_n;
++#ifdef RT_FAST_N
++gfn rt_fast_arr[RT_FAST_N];   // (0017) the table of rt_fast_tab, at a fixed address
++#endif   // covers .text only (~16 MB)
+ __attribute__((constructor(102))) static void fast_init(void) {
+     for (int i = 0; i < ngsections; i++)
+         if (!strcmp(gsections[i].name, ".text")) { rt_fast_lo = gsections[i].va; rt_fast_n = (gsections[i].vsize + 15) / 16; }
+     if (!rt_fast_n) return;
++#ifdef RT_FAST_N
++    // (ios patch 0017) the translated code was compiled for these bounds and indexes rt_fast_arr directly
++    if (rt_fast_lo != RT_FAST_LO || rt_fast_n != RT_FAST_N) {
++        fprintf(stderr, "[rt] fast call table: .text 0x%llx/%llu entries, the code was built for 0x%llx/%llu\n",
++                (unsigned long long)rt_fast_lo, (unsigned long long)rt_fast_n, (unsigned long long)RT_FAST_LO, (unsigned long long)RT_FAST_N);
++        abort();
++    }
++    rt_fast_tab = rt_fast_arr;
++#else
+     rt_fast_tab = calloc(rt_fast_n, sizeof(gfn));
++#endif
+     for (int i = 0; i < ngfuncs; i++) {
+         uint64_t off = gfuncs[i].addr - rt_fast_lo;
+         if (gfuncs[i].addr >= rt_fast_lo && !(off & 15) && off / 16 < rt_fast_n) rt_fast_tab[off / 16] = gfuncs[i].fn;
